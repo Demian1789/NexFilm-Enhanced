@@ -354,13 +354,14 @@ impl ResolvedLens {
         height: u32,
         settings: &LensCorrection,
     ) -> (Modifier, [bool; 3]) {
+        // Lensfun maps corrected output coordinates to the captured input.
         let mut modifier = Modifier::new(
             &self.lens,
             self.focal,
             self.camera.crop_factor,
             width,
             height,
-            true,
+            false,
         );
         let distortion = settings.distortion && modifier.enable_distortion_correction(&self.lens);
         let tca = settings.tca && modifier.enable_tca_correction(&self.lens);
@@ -407,24 +408,36 @@ impl ResolvedLens {
             .for_each_init(
                 || (vec![0.0; row_width * 2], vec![0.0; row_width * 6]),
                 |(geometry, chromatic), (y, row)| {
-                    if tca {
-                        modifier.apply_subpixel_distortion(0.0, y as f32, row_width, 1, chromatic);
-                    } else {
+                    if distortion {
                         modifier.apply_geometry_distortion(0.0, y as f32, row_width, 1, geometry);
+                    } else if tca {
+                        modifier.apply_subpixel_distortion(0.0, y as f32, row_width, 1, chromatic);
                     }
                     for (x, out) in row.chunks_exact_mut(3).enumerate() {
+                        let center = if distortion {
+                            [geometry[x * 2], geometry[x * 2 + 1]]
+                        } else {
+                            [x as f32, y as f32]
+                        };
+                        let mut combined = [0.0; 6];
+                        let subpixels = if tca && distortion {
+                            modifier.apply_subpixel_distortion(
+                                center[0],
+                                center[1],
+                                1,
+                                1,
+                                &mut combined,
+                            );
+                            Some(combined.as_slice())
+                        } else if tca {
+                            Some(&chromatic[x * 6..x * 6 + 6])
+                        } else {
+                            None
+                        };
                         for (channel, value) in out.iter_mut().enumerate() {
-                            let offset = x * 6 + channel * 2;
-                            let mut point = if tca {
-                                [chromatic[offset], chromatic[offset + 1]]
-                            } else {
-                                [geometry[x * 2], geometry[x * 2 + 1]]
-                            };
-                            if tca && distortion {
-                                modifier.apply_geometry_distortion(
-                                    point[0], point[1], 1, 1, &mut point,
-                                );
-                            }
+                            let point = subpixels
+                                .map(|coords| [coords[channel * 2], coords[channel * 2 + 1]])
+                                .unwrap_or(center);
                             *value = interpolate(source, point, channel);
                         }
                     }
