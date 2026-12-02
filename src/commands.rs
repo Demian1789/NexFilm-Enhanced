@@ -11104,6 +11104,9 @@ pub async fn prepare_proxy(
         // from another frame can still be replaced on it right here.
         let pipeline_state = {
             let mut item = write_lock(&item_arc);
+            if item.params.lens_correction != lens_settings {
+                return Err("STALE_LENS_SETTINGS".into());
+            }
             item.pipeline_state.processing_report.input_domain = input_domain.clone();
             extend_unique_fallback_reasons(
                 &mut item.pipeline_state.processing_report,
@@ -11463,7 +11466,7 @@ pub async fn prepare_proxy(
     let (retained_long_edge, pipeline_state) = {
         let mut item = write_lock(&item_arc);
         if item.params.lens_correction != lens_settings {
-            return Err("Lens settings changed during preview preparation".into());
+            return Err("STALE_LENS_SETTINGS".into());
         }
         let mut reconciled = reconcile_prepared_proxy_state(
             &item,

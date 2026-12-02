@@ -11145,7 +11145,14 @@ function ensureProxyPrepared(id, targetLongEdge = null) {
         return existing.promise.then(() => ensureProxyPrepared(id, requestedTarget));
     }
     const entry = { targetLongEdge: requestedTarget, promise: null };
-    const promise = invoke('prepare_proxy', { id, targetLongEdge: requestedTarget })
+    const prepare = () => invoke('prepare_proxy', { id, targetLongEdge: requestedTarget });
+    const promise = prepare()
+        .catch(error => {
+            // Prewarm or a resolution upgrade may have started before the
+            // lens edit. Let callers sharing the job obtain the new pixels.
+            if (String(error).includes('STALE_LENS_SETTINGS')) return prepare();
+            throw error;
+        })
         .then(result => {
             applyPreparedProxyResult(id, result);
             return preparedProxyLongEdge(result);
