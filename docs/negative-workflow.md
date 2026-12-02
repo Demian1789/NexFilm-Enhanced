@@ -77,3 +77,12 @@ node scripts/smoke-negative-workflow.cjs target/release/nexfilm_engine.exe targe
 
 - 桌面验收记录为 `target/negative-workflow-smoke/run-qaDX7r/report.json`。
 - 修订版安装包的 SHA-256 为 `8C04D059C2EC9D44D13F6F5D0A460654E6D15A89A3C07F926C16FA0C16B90C7B`。
+
+## 尼康镜头匹配修订
+
+内置 Lensfun 0.7.0 收录 Nikon Z 7II 和 NIKKOR Z MC 105mm f/2.8 VR S。机身匹配现在读取数据库中的原名和别名。应用后可在镜头校正面板看到畸变和横向色差。本次 f/10 的 NEF 缺少对焦距离，暗角校正保持停用。
+
+修订版通过 501 项 Rust 测试和 29 项前端单元测试。实际 Nikon NEF 和 Sony ARW 均自动匹配，应用后预览像素发生变化，原始 RAW 的 SHA-256 一致。Nikon NEF 导出 8288 × 5520 的 16 位 TIFF。
+
+- 桌面验收记录为 `target/negative-workflow-smoke/run-AoQ3ei/report.json`。
+- 修订版安装包的 SHA-256 为 `1696E495A7EEA8EE4D75D0E940DF3309F16704B8DA642EE574180B6ACE352BE1`。

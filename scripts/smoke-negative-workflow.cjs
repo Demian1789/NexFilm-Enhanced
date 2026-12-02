@@ -353,6 +353,16 @@ async function exportTiff(page, id, stem, positions = []) {
             }
             const lens = await page.evaluate(id => invoke('inspect_lens_profile', { id, settings: defaultLensCorrection }), rawItem.id);
             assert.ok(lens.metadata.camera && lens.metadata.focal > 0, JSON.stringify(lens.metadata));
+            if (lens.metadata.make.toLowerCase().includes('nikon')
+                && /z7(?:2|ii)$/.test(lens.metadata.camera.toLowerCase().replace(/[^a-z0-9]/g, ''))
+                && lens.metadata.lens.toLowerCase().includes('nikkor z mc 105mm')) {
+                assert.equal(lens.status, 'automatic', JSON.stringify(lens));
+                assert.deepEqual(lens.available.slice(0, 2), [true, true]);
+                if (lens.metadata.distance == null) {
+                    assert.equal(lens.available[2], false);
+                    assert.equal(lens.vignetting_needs_distance, true);
+                }
+            }
             let lensChangedPreview = false;
             if (lens.status === 'automatic' && lens.available.some(Boolean)) {
                 const proxyProbe = () => {

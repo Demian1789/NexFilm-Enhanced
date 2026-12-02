@@ -12395,11 +12395,14 @@ async function refreshLensStatus(settings = readLensControls()) {
         const available = ['lens.distortion', 'lens.tca', 'lens.vignetting']
             .filter((_, index) => status.available[index]).map(key => i18nText(key)).join(' / ');
         const matchLabels = { automatic: 'lens.automatic', manual: 'lens.manual', unavailable: 'lens.unavailable',
-            unmatched: 'lens.unmatched', needsFocal: 'lens.needsFocal' };
+            cameraExifMissing: 'lens.cameraExifMissing', cameraUnmatched: 'lens.cameraUnmatched',
+            lensExifMissing: 'lens.lensExifMissing', profileUnmatched: 'lens.profileUnmatched',
+            needsFocal: 'lens.needsFocal' };
         lensStatus.textContent = [
             i18nText(matchLabels[status.status] || 'lens.unmatched') + ' · ' + status.source,
             [meta.make, meta.camera, meta.lens, ...measurements].filter(Boolean).join(' · '),
             available && i18nText('lens.available') + ' · ' + available,
+            status.vignetting_needs_distance && i18nText('lens.vignettingNeedsDistance'),
         ].filter(Boolean).join('\n');
         return status;
     } catch (error) {

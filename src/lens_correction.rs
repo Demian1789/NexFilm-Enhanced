@@ -57,6 +57,7 @@ pub struct LensStatus {
     pub camera: Option<String>,
     pub lens: Option<String>,
     pub available: [bool; 3],
+    pub vignetting_needs_distance: bool,
     pub cameras: Vec<String>,
     pub lenses: Vec<String>,
 }
@@ -165,6 +166,16 @@ fn key(text: &str) -> String {
         .collect()
 }
 
+fn without_make_prefix<'a>(model: &'a str, makes: &[String]) -> &'a str {
+    makes
+        .iter()
+        .filter(|make| !make.is_empty())
+        .filter_map(|make| model.strip_prefix(make))
+        .filter(|model| !model.is_empty())
+        .min_by_key(|model| model.len())
+        .unwrap_or(model)
+}
+
 fn exact_camera(db: &Database, meta: &LensMetadata) -> Option<Camera> {
     if meta.make.is_empty() || meta.camera.is_empty() {
         return None;
@@ -175,9 +186,17 @@ fn exact_camera(db: &Database, meta: &LensMetadata) -> Option<Camera> {
         .cameras
         .iter()
         .filter(|camera| {
-            key(&camera.maker) == make
-                && (key(&camera.model) == model
-                    || format!("{}{}", make, key(&camera.model)) == model)
+            let makes: Vec<_> = std::iter::once(&camera.maker)
+                .chain(camera.maker_localized.values())
+                .map(|name| key(name))
+                .collect();
+            makes.contains(&make)
+                && std::iter::once(&camera.model)
+                    .chain(camera.model_localized.values())
+                    .any(|alias| {
+                        without_make_prefix(&key(alias), &makes)
+                            == without_make_prefix(&model, &makes)
+                    })
         })
         .collect();
     let first = *matches.first()?;
@@ -293,7 +312,6 @@ pub(crate) fn resolve(
             .find(|lens| lens_name(lens) == settings.lens)
             .cloned()
     };
-    let matched = camera.is_some() && lens.is_some();
     let focal = positive(settings.focal).or(meta.focal).or_else(|| {
         lens.as_ref()
             .and_then(|lens| (lens.focal_min == lens.focal_max).then_some(lens.focal_min))
@@ -302,12 +320,21 @@ pub(crate) fn resolve(
     let aperture = positive(settings.aperture).or(meta.aperture);
     let distance = positive(settings.distance).or(meta.distance);
     let mut status = LensStatus {
-        metadata: meta,
         source,
         status: if !supported {
             "unavailable"
-        } else if !matched {
-            "unmatched"
+        } else if camera.is_none() {
+            if settings.camera.is_empty() && (meta.make.is_empty() || meta.camera.is_empty()) {
+                "cameraExifMissing"
+            } else {
+                "cameraUnmatched"
+            }
+        } else if lens.is_none() {
+            if settings.lens.is_empty() && meta.lens.is_empty() {
+                "lensExifMissing"
+            } else {
+                "profileUnmatched"
+            }
         } else if focal.is_none() {
             "needsFocal"
         } else if settings.camera.is_empty() && settings.lens.is_empty() {
@@ -317,7 +344,9 @@ pub(crate) fn resolve(
         },
         camera: camera.as_ref().map(camera_name),
         lens: lens.as_ref().map(lens_name),
+        metadata: meta,
         available: [false; 3],
+        vignetting_needs_distance: false,
         cameras: Vec::new(),
         lenses: Vec::new(),
     };
@@ -329,21 +358,24 @@ pub(crate) fn resolve(
         status.lenses.sort_unstable();
         status.lenses.dedup();
     }
-    let resolved =
-        if let (true, Some(camera), Some(lens), Some(focal)) = (supported, camera, lens, focal) {
-            let matched = ResolvedLens {
-                camera,
-                lens,
-                focal,
-                aperture,
-                distance,
-            };
-            let (_, available) = matched.modifier(600, 400, &LensCorrection::default());
-            status.available = available;
-            Some(matched)
-        } else {
-            None
+    let resolved = if let (true, Some(camera), Some(lens), Some(focal)) =
+        (supported, camera, lens, focal)
+    {
+        let matched = ResolvedLens {
+            camera,
+            lens,
+            focal,
+            aperture,
+            distance,
         };
+        let (_, available) = matched.modifier(600, 400, &LensCorrection::default());
+        status.available = available;
+        status.vignetting_needs_distance =
+            settings.vignetting && distance.is_none() && !matched.lens.calib_vignetting.is_empty();
+        Some(matched)
+    } else {
+        None
+    };
     Ok((status, resolved))
 }
 
@@ -527,6 +559,44 @@ mod tests {
             .unwrap()
             .1
             .is_none());
+    }
+
+    #[test]
+    fn bundled_nikkor_macro_matches_z7ii_with_raw_and_display_aliases() {
+        let db = bundled().unwrap();
+        let lens_name = "Nikkor Z MC 105mm f/2.8 VR S";
+        for (make, model) in [
+            ("Nikon", "Z 7 2"),
+            ("NIKON CORPORATION", "NIKON Z 7_2"),
+            ("Nikon", "Z 7II"),
+        ] {
+            let meta = LensMetadata {
+                make: make.into(),
+                camera: model.into(),
+                lens: lens_name.into(),
+                ..Default::default()
+            };
+            let camera = exact_camera(db, &meta).unwrap();
+            assert_eq!(
+                camera.model_localized.get("en").map(String::as_str),
+                Some("Z 7II")
+            );
+            let lens = exact_lens(db, &camera, &meta).unwrap();
+            assert_eq!(lens.model, lens_name);
+            assert_eq!(camera.mount, "Nikon Z");
+            assert!(!lens.calib_vignetting.is_empty());
+            let resolved = ResolvedLens {
+                camera,
+                lens,
+                focal: 105.0,
+                aperture: Some(10.0),
+                distance: None,
+            };
+            assert_eq!(
+                resolved.modifier(600, 400, &LensCorrection::default()).1,
+                [true, true, false]
+            );
+        }
     }
 
     #[test]
