@@ -1,0 +1,17 @@
+{
+  "productName": "NexFilm Engine Enhanced",
+  "identifier": "com.nexfilm.engine.enhanced",
+  "app": {
+    "windows": [{
+      "title": "NexFilm Engine Enhanced",
+      "width": 1400,
+      "height": 900
+    }]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": { "endpoints": [] }
+  }
+}
