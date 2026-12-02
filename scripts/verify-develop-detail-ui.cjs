@@ -249,7 +249,7 @@ setTimeout(() => {
             });
         results.collapseStored = localStorage.getItem('nexfilm-collapsed-modules');
         results.navButtons = document.querySelectorAll('.module-nav-btn').length;
-        results.curveChannels = document.querySelectorAll('.tone-curve-channel').length;
+        results.curveChannels = document.querySelectorAll('#tone-curve-channels .tone-curve-channel').length;
         results.detailSliders = ['sharpening-amount', 'sharpening-radius', 'sharpening-detail',
             'sharpening-masking', 'texture', 'clarity', 'dehaze']
             .filter(id => Boolean(document.getElementById(id))).length;

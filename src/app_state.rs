@@ -1412,6 +1412,12 @@ pub struct TuningParams {
     pub tone: ToneParams,
     #[serde(flatten)]
     pub curve: CurveParams,
+    #[serde(default)]
+    pub tonal_balance: crate::tonal_balance::TonalBalance,
+    #[serde(default)]
+    pub manual_film_base: Option<crate::film_base_sample::FilmBaseSample>,
+    #[serde(default)]
+    pub lens_correction: crate::lens_correction::LensCorrection,
     #[serde(flatten)]
     pub detail: DetailParams,
     #[serde(flatten)]
@@ -1430,6 +1436,9 @@ impl Default for TuningParams {
             exposure: ExposureParams::default(),
             tone: ToneParams::default(),
             curve: CurveParams::default(),
+            tonal_balance: crate::tonal_balance::TonalBalance::default(),
+            manual_film_base: None,
+            lens_correction: crate::lens_correction::LensCorrection::default(),
             detail: DetailParams::default(),
             sprocket: SprocketParams::default(),
             lut: LutParams::default(),
@@ -1456,6 +1465,19 @@ mod tuning_params_tests {
         assert_eq!(params.tone.saturation, 0.0);
         assert_eq!(params.tone.temperature, 0.0);
         assert_eq!(params.tone.tint, 0.0);
+    }
+
+    #[test]
+    fn older_projects_default_to_automatic_base_and_neutral_lens_and_tonal_controls() {
+        let mut value = serde_json::to_value(TuningParams::default()).unwrap();
+        let legacy = value.as_object_mut().unwrap();
+        for key in ["manual_film_base", "lens_correction", "tonal_balance"] {
+            legacy.remove(key);
+        }
+        let params: TuningParams = serde_json::from_value(value).unwrap();
+        assert!(params.manual_film_base.is_none());
+        assert!(!params.lens_correction.enabled);
+        assert!(!params.tonal_balance.is_active());
     }
 
     #[test]

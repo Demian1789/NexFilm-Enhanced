@@ -3913,3 +3913,19 @@ body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
 }
 .updater-primary-button[hidden],
 .updater-secondary-button[hidden] { display: none; }
+
+.tonal-range { display: block; width: 100%; height: auto; touch-action: none; }
+#tonal-controls label { display: grid; grid-template-columns: 1fr 1fr 44px; gap: 6px; align-items: center; }
+#tonal-controls input { min-width: 0; }
+#tonal-controls input[type=number] { background: #252529; color: inherit; }
+#inspector-tonal summary { cursor: pointer; }
+
+#film-base-swatch { width: 14px; height: 14px; border: 1px solid #888; }
+.film-base-box { position: absolute; pointer-events: none; border: 1px solid #fff; box-shadow: 0 0 0 1px #171717; z-index: 4; }
+
+#inspector-lens summary { cursor: pointer; }
+#lens-status { display: block; overflow-wrap: anywhere; color: #a1a1aa; }
+#lens-controls label:has(input[list], input[type=number]) { display: grid; gap: 3px; }
+#lens-controls input[list], #lens-controls input[type=number] { min-width: 0; background: #252529; padding: 3px; }
+
+#lens-status { white-space: pre-line; }

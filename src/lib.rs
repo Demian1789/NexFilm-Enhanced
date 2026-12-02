@@ -7,14 +7,17 @@ pub mod commands;
 pub mod core_math;
 pub(crate) mod dng_opcode;
 pub(crate) mod dng_writer;
+pub mod film_base_sample;
 pub mod film_border;
 pub mod geometry;
 pub mod io_processor;
+pub mod lens_correction;
 pub mod persistence;
 pub mod pipeline;
 pub(crate) mod raw_backend;
 pub(crate) mod rawler_backend;
 pub mod scanner_profile;
+pub mod tonal_balance;
 pub mod updater;
 
 #[cfg(test)]

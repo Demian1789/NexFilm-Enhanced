@@ -90,19 +90,14 @@ assert.doesNotMatch(
     /d_min|d_max/,
     'Batch Apply must not move another frame\'s display endpoints',
 );
-// The modal carries no module picker: the batch always applies the frame's
-// Film Area and its film base together.
+// The original Film Area action still carries the automatic base. The
+// optional workflow groups are separate edits without display endpoints.
 const htmlSource = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
-assert.doesNotMatch(
-    htmlSource,
-    /batch-module-film-area|batch-module-film-base/,
-    'Batch Apply must not ask which settings to apply',
-);
-assert.match(
-    mainSource,
-    /const modules = \['film_area', 'base_color'\];/,
-    'Batch Apply must always send the Film Area and the film base',
-);
+assert.match(htmlSource, /id="workflow-sync-modules"/);
+assert.match(mainSource, /if \(modules.includes\('film_area'\)\) modules.push\('base_color'\);/);
+for (const module of ['manual_film_base', 'lens_correction', 'tonal_balance']) {
+    assert.ok(htmlSource.includes('value="' + module + '"'));
+}
 assert.match(batchSource, /fn mark_inherited_film_base\(/);
 assert.match(batchSource, /fn target_keeps_its_own_base\(/);
 assert.doesNotMatch(

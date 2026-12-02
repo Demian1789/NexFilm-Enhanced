@@ -1,4 +1,4 @@
-use crate::app_state::{BaseColor, GeometryState, PipelineState};
+use crate::app_state::{BaseColor, GeometryState, PipelineState, TuningParams};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +7,9 @@ use std::collections::HashSet;
 pub const GEOMETRY_MODULE: &str = "geometry";
 pub const FILM_AREA_MODULE: &str = "film_area";
 pub const FILM_BASE_MODULE: &str = "base_color";
+pub const MANUAL_BASE_MODULE: &str = "manual_film_base";
+pub const TONAL_MODULE: &str = "tonal_balance";
+pub const LENS_MODULE: &str = "lens_correction";
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ImageKey {
@@ -25,6 +28,7 @@ pub struct BatchCopyResult {
 pub struct BatchCopyCommit {
     pub result: BatchCopyResult,
     pub geometry: Option<Value>,
+    pub tuning: Vec<(ImageKey, TuningParams)>,
     /// The source frame's film base, used as a place-holder only on targets that
     /// have no measurement of their own. Every target keeps its own pipeline
     /// state and re-measures the base as soon as it is decoded.
@@ -67,6 +71,7 @@ pub fn copy_settings_transaction(
                 modules: modules.to_vec(),
             },
             geometry: None,
+            tuning: Vec::new(),
             inherited_base_color: None,
             inherited_targets: Vec::new(),
         });
@@ -111,8 +116,61 @@ pub fn copy_settings_transaction(
         };
     let source_base_color = source_film_base.as_deref().filter(|base| !base.is_empty());
     let mut inherited_targets = Vec::new();
+    let mut tuning = Vec::new();
+    let copies = |name| modules.iter().any(|module| module == name);
+    let read_tuning = |key: &ImageKey| -> Result<TuningParams, String> {
+        let json: String = transaction
+            .query_row(
+                "SELECT params FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                params![key.roll_id, key.file_path],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Failed to read tuning parameters: {error}"))?;
+        serde_json::from_str(&json).map_err(|error| format!("Invalid tuning parameters: {error}"))
+    };
+    let source_tuning = (copies(LENS_MODULE) || copies(TONAL_MODULE) || copies(MANUAL_BASE_MODULE))
+        .then(|| read_tuning(source))
+        .transpose()?;
 
     for target in &targets {
+        if let Some(source_params) = &source_tuning {
+            let mut next = read_tuning(target)?;
+            if copies(LENS_MODULE) && next.lens_correction != source_params.lens_correction {
+                next.lens_correction = source_params.lens_correction.clone();
+                next.manual_film_base = None;
+            }
+            if copies(TONAL_MODULE) {
+                next.tonal_balance = source_params.tonal_balance.clone();
+            }
+            if copies(MANUAL_BASE_MODULE) {
+                let sample = source_params
+                    .manual_film_base
+                    .as_ref()
+                    .filter(|sample| sample.locked)
+                    .ok_or("Lock the source frame's film-base sample before synchronizing it.")?;
+                let matches_capture = sample.capture_key.as_ref().is_some_and(|key| {
+                    crate::lens_correction::capture_signature(&target.file_path).as_ref()
+                        == Some(key)
+                });
+                if target.roll_id != source.roll_id
+                    || !matches_capture
+                    || next.lens_correction != source_params.lens_correction
+                {
+                    return Err(format!(
+                        "Film-base capture settings could not be matched: {}",
+                        target.file_path
+                    ));
+                }
+                next.manual_film_base = Some(sample.clone());
+            }
+            let json = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+            transaction.execute(
+                "UPDATE image_states SET params = ?1, thumbnail_base64 = embedded_thumb_base64,
+                 rendered_thumb_base64 = NULL, updated_at = ?2 WHERE roll_id = ?3 AND file_path = ?4",
+                params![json, updated_at, target.roll_id, target.file_path],
+            ).map_err(|error| format!("Failed to save synchronized settings: {error}"))?;
+            tuning.push((target.clone(), next));
+        }
         if let Some(source_geometry) = source_geometry.as_ref() {
             let mut target_geometry = read_json_column(&transaction, target, "geom", "target")?;
             let previous_geometry = geometry_for_analysis(&target_geometry)?;
@@ -236,6 +294,7 @@ pub fn copy_settings_transaction(
             modules: modules.to_vec(),
         },
         geometry: source_geometry,
+        tuning,
         inherited_base_color: source_base_color.map(str::to_string),
         inherited_targets,
     })
@@ -279,7 +338,12 @@ fn validate_modules(modules: &[String]) -> Result<(), String> {
     if let Some(module) = modules.iter().find(|module| {
         !matches!(
             module.as_str(),
-            GEOMETRY_MODULE | FILM_AREA_MODULE | FILM_BASE_MODULE
+            GEOMETRY_MODULE
+                | FILM_AREA_MODULE
+                | FILM_BASE_MODULE
+                | MANUAL_BASE_MODULE
+                | TONAL_MODULE
+                | LENS_MODULE
         )
     }) {
         return Err(format!("Unsupported settings module: {module}"));

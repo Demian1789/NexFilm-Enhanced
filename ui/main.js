@@ -1718,6 +1718,9 @@ function captureEditState() {
             exp_b: parseFloat(sliders.expb.el.value),
             highlights: parseFloat(sliders.highlights.el.value),
             shadows: parseFloat(sliders.shadows.el.value),
+            tonal_balance: NexFilmTonalBalance.normalize(tonalEditor.value),
+            manual_film_base: manualFilmBase ? cloneSettingsValue(manualFilmBase) : null,
+            lens_correction: { ...lensCorrection },
             curve_rgb: NexFilmToneCurve.clonePoints(curvePoints.rgb),
             curve_red: NexFilmToneCurve.clonePoints(curvePoints.red),
             curve_green: NexFilmToneCurve.clonePoints(curvePoints.green),
@@ -1827,7 +1830,8 @@ async function restoreEditHistory(direction) {
         updatePipelineStatus();
         updateAutoInvertAvailability();
         const keepsRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
-        let needsProxyReload = false;
+        let needsProxyReload = JSON.stringify(currentState.params.lens_correction)
+            !== JSON.stringify(nextState.params.lens_correction);
         if (keepsRollAnchorNegative) {
             previewCanvas.style.display = 'none';
             const item = findKnownItem(imageId);
@@ -1877,6 +1881,7 @@ async function restoreEditHistory(direction) {
         if (needsProxyReload) {
             await reloadDevelopProxy(current_geom, {
                 showLoading: false,
+                prepare: true,
                 expectedId: imageId,
                 expectedToken: requestToken,
             });
@@ -2526,6 +2531,9 @@ function saveCurrentState() {
         exp_b: parseFloat(sliders.expb.el.value),
         highlights: parseFloat(sliders.highlights.el.value),
         shadows: parseFloat(sliders.shadows.el.value),
+        tonal_balance: NexFilmTonalBalance.normalize(tonalEditor.value),
+        manual_film_base: manualFilmBase ? cloneSettingsValue(manualFilmBase) : null,
+        lens_correction: { ...lensCorrection },
         curve_rgb: NexFilmToneCurve.clonePoints(curvePoints.rgb),
         curve_red: NexFilmToneCurve.clonePoints(curvePoints.red),
         curve_green: NexFilmToneCurve.clonePoints(curvePoints.green),
@@ -2656,6 +2664,29 @@ let u_border_exposure_loc;
 let u_baseline_pass_loc;
 let u_curve_lut_loc;
 let u_has_curve_loc;
+let tonalUniforms;
+let negativeViewUniform;
+let manualFilmBase = null;
+const defaultLensCorrection = {
+    enabled: false, camera: '', lens: '', xml: null, focal: null, aperture: null, distance: null,
+    distortion: true, tca: true, vignetting: true,
+};
+let lensCorrection = { ...defaultLensCorrection };
+let originalNegativeView = false;
+let filmBasePicker = null;
+let filmBaseDrag = null;
+let filmBaseSampleSerial = 0;
+const tonalHistogramPixels = new Uint8Array(64 * 64 * 4);
+const tonalEditor = NexFilmTonalBalance.mount({
+    translate: i18nText,
+    begin: pushUndoState,
+    changed() {
+        if (!activeId) return;
+        scheduleBackendSync('tonal_balance');
+        requestRender();
+    },
+    refresh: requestRender,
+});
 let u_alpha_guard_loc;
 let u_positive_to_display_loc;
 let u_camera_native_display_loc;
@@ -3262,11 +3293,43 @@ function initWebGL({ quiet = false } = {}) {
         return (clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
     }
 
+    uniform vec4 u_tonal_ranges[3];
+    uniform vec3 u_tonal_gains[3];
+    uniform int u_tonal_active;
+    uniform int u_tonal_preserve;
+    uniform int u_tonal_view;
+    uniform int u_negative_view;
+
+    float decodeTonalSrgb(float value) {
+        float n = abs(value);
+        return sign(value) * (n <= 0.04045 ? n / 12.92 : pow((n + 0.055) / 1.055, 2.4));
+    }
+
+    float encodeTonalSrgb(float value) {
+        return sign(value) * encodeSrgb(abs(value));
+    }
+
+    vec3 tonalWeights(float x) {
+        vec3 raw;
+        for (int index = 0; index < 3; index++) {
+            vec4 range = u_tonal_ranges[index];
+            float delta = x - range.x;
+            float blend = delta / (range.w * (delta < 0.0 ? range.y : range.z));
+            float rising = smoothstep(-1.0, 1.0, blend);
+            raw[index] = index == 0 ? 1.0 - rising
+                : index == 1 ? 1.0 - smoothstep(0.0, 1.0, abs(blend)) : rising;
+        }
+        float shadow = 0.01 * (1.0 - smoothstep(0.0, 50.0, x));
+        float highlight = 0.01 * smoothstep(50.0, 100.0, x);
+        raw += vec3(shadow, 0.01 - shadow - highlight, highlight);
+        return raw / (raw.x + raw.y + raw.z);
+    }
+
     void main() {
         vec2 oriented_uv = applyLensDistortion(applyPerspective(v_texcoord));
-        vec2 warped_uv = mapOrientedToSource(oriented_uv);
+        vec2 warped_uv = u_negative_view != 0 ? v_texcoord : mapOrientedToSource(oriented_uv);
         if (warped_uv.x < 0.0 || warped_uv.x > 1.0 || warped_uv.y < 0.0 || warped_uv.y > 1.0) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            outColor = vec4(0.0, 0.0, 0.0, u_tonal_view == 4 ? 0.0 : 1.0);
             return;
         }
 
@@ -3293,7 +3356,7 @@ function initWebGL({ quiet = false } = {}) {
 
         vec4 texel = warped_texel;
         if (u_capture_corrected_pipeline != 0 && texel.a < 0.5) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            outColor = vec4(0.0, 0.0, 0.0, u_tonal_view == 4 ? 0.0 : 1.0);
             return;
         }
         vec3 raw_rgb = texel.rgb;
@@ -3310,6 +3373,13 @@ function initWebGL({ quiet = false } = {}) {
         // negative until the user explicitly confirms the film area and runs
         // Auto Invert. This prevents a loaded proxy from silently becoming a
         // positive image because the density shader ran with a zero base.
+        if (u_negative_view != 0) {
+            if (u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0) {
+                raw_rgb = u_positive_to_display * raw_rgb;
+            }
+            outColor = vec4(linearSrgbToDisplay(raw_rgb), 1.0);
+            return;
+        }
         if (u_invert_enabled == 0) {
             vec3 staged = clamp(raw_rgb * exp2(vec3(u_master_exposure) + u_exposure), 0.0, 1.0);
             if (u_mode != 0) {
@@ -3330,7 +3400,7 @@ function initWebGL({ quiet = false } = {}) {
         
         if (u_capture_corrected_pipeline != 0
             && (raw_rgb.r <= 0.0 || raw_rgb.g <= 0.0 || raw_rgb.b <= 0.0)) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            outColor = vec4(0.0, 0.0, 0.0, u_tonal_view == 4 ? 0.0 : 1.0);
             return;
         }
         float epsilon = 1e-6;
@@ -3400,6 +3470,25 @@ function initWebGL({ quiet = false } = {}) {
             : pow(display_linear, vec3(1.0 / safe_gamma));
         // The Tone Curve sits between the Printer Lights and the Aesthetics
         // stage, exactly where the panel puts it.
+        if (u_tonal_active != 0 || u_tonal_view != 0) {
+            const vec3 lumaCoefficients = vec3(0.2126, 0.7152, 0.0722);
+            vec3 linear = vec3(decodeTonalSrgb(final_rgb.r), decodeTonalSrgb(final_rgb.g), decodeTonalSrgb(final_rgb.b));
+            float luminance = dot(linear, lumaCoefficients);
+            float x = encodeSrgb(clamp(luminance, 0.0, 1.0));
+            vec3 weights = tonalWeights(x * 100.0);
+            if (u_tonal_view > 0) {
+                float diagnostic = u_tonal_view == 4 ? x : weights[u_tonal_view - 1];
+                outColor = vec4(vec3(diagnostic), 1.0);
+                return;
+            }
+            vec3 stops = weights.x * u_tonal_gains[0] + weights.y * u_tonal_gains[1] + weights.z * u_tonal_gains[2];
+            linear *= exp2(stops);
+            float adjustedLuma = dot(linear, lumaCoefficients);
+            if (u_tonal_preserve != 0 && luminance > 1e-6 && adjustedLuma > 1e-6) {
+                linear *= clamp(luminance / adjustedLuma, 0.5, 2.0);
+            }
+            final_rgb = vec3(encodeTonalSrgb(linear.r), encodeTonalSrgb(linear.g), encodeTonalSrgb(linear.b));
+        }
         final_rgb = applyToneCurves(final_rgb);
         final_rgb = applyPostGammaAdjustments(final_rgb);
         if (u_has_lut == 1) {
@@ -3557,6 +3646,10 @@ function initWebGL({ quiet = false } = {}) {
     u_highlight_threshold_loc = gl.getUniformLocation(shaderProgram, "u_highlight_threshold");
     u_curve_lut_loc = gl.getUniformLocation(shaderProgram, "u_curve_lut");
     u_has_curve_loc = gl.getUniformLocation(shaderProgram, "u_has_curve");
+    negativeViewUniform = gl.getUniformLocation(shaderProgram, "u_negative_view");
+    tonalUniforms = Object.fromEntries(['ranges[0]', 'gains[0]', 'active', 'preserve', 'view'].map(name => [
+        name, gl.getUniformLocation(shaderProgram, 'u_tonal_' + name)
+    ]));
     u_alpha_guard_loc = gl.getUniformLocation(shaderProgram, "u_alpha_guard");
     u_positive_to_display_loc = gl.getUniformLocation(shaderProgram, "u_positive_to_display");
     u_camera_native_display_loc = gl.getUniformLocation(shaderProgram, "u_camera_native_display");
@@ -5270,11 +5363,18 @@ function applyDevelopUniforms({
     renderHeight = gl.canvas.height,
     sourceWidth = renderWidth,
     sourceHeight = renderHeight,
+    tonalView = 0,
+    negativeView = false,
 }) {
     basePassKey = 0;
     gl.useProgram(shaderProgram);
     gl.bindVertexArray(vao);
     const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 0 : 1;
+    baseUniform1i(negativeViewUniform, negativeView ? 1 : 0);
+    const manualDensity = manualFilmBase?.domain === currentFilmBaseDomain()
+        && manualFilmBase.rgb.every(value => value >= 1e-4 && value < 0.98)
+        ? manualFilmBase.rgb.map(value => -Math.log10(value)) : null;
+    const previewBase = manualDensity || currentBaseDensity;
     // dmin/dmax are tracked globally
     const expVal = parseFloat(sliders.exposure.el.value);
     const exprVal = parseFloat(sliders.expr.el.value);
@@ -5284,9 +5384,9 @@ function applyDevelopUniforms({
 
         baseUniform3f(
             u_base_density_loc,
-            proxyHasAnalyzedBase ? currentBaseDensity[0] : 0.0,
-            proxyHasAnalyzedBase ? currentBaseDensity[1] : 0.0,
-            proxyHasAnalyzedBase ? currentBaseDensity[2] : 0.0,
+            proxyHasAnalyzedBase ? previewBase[0] : 0.0,
+            proxyHasAnalyzedBase ? previewBase[1] : 0.0,
+            proxyHasAnalyzedBase ? previewBase[2] : 0.0,
         );
     baseUniform3f(
         u_dmin_loc,
@@ -5379,6 +5479,18 @@ function applyDevelopUniforms({
     // works on its own unit so it can never displace the picture texture.
     ensureCurveLutTexture();
     baseUniform1i(u_has_curve_loc, hasCurveLut ? 1 : 0);
+    const balance = tonalEditor.value;
+    const gains = balance.bands.flatMap(band => band.rgb.map(value => value * 0.01));
+    const active = mode === 0 && gains.some(value => value !== 0);
+    baseUniform1i(tonalUniforms.active, active ? 1 : 0);
+    baseUniform1i(tonalUniforms.view, tonalView);
+    if (active || tonalView) {
+        const ranges = balance.bands.flatMap(band => band.range);
+        ranges.forEach(mixBasePassKey);
+        gl.uniform4fv(tonalUniforms['ranges[0]'], ranges);
+        baseUniform3fv(tonalUniforms['gains[0]'], gains);
+        baseUniform1i(tonalUniforms.preserve, balance.preserve_luminance ? 1 : 0);
+    }
     // Every sampler the program declares is bound to a texture of its own type
     // on every draw, with a 1x1 placeholder standing in when a LUT is off.
     gl.activeTexture(gl.TEXTURE0);
@@ -5518,6 +5630,9 @@ function renderDevelopFrame(
 }
 
 function currentPreviewSourcePass() {
+    if (originalNegativeView) {
+        return { passCrop: { x: 0, y: 0, width: 1, height: 1 }, sourcePassWidth: proxyWidth, sourcePassHeight: proxyHeight };
+    }
     const orientedSize = NexFilmGeometry.getOrientedDimensions(
         proxyWidth,
         proxyHeight,
@@ -5605,7 +5720,16 @@ function renderWebGL() {
     // readback in the next frame.
     const shouldRefreshViz = !sliderDragActive && !scopeThresholdDrag
         && (!histogramReadbackReady || now - lastHistogramReadAt >= 33);
-    if (shouldRefreshViz) {
+    if (shouldRefreshViz && !tonalEditor.dragging) {
+        if (tonalEditor.histogramVisible && proxyHasAnalyzedBase) {
+            applyDevelopUniforms({
+                cropRect, scopeWarning: 0, alphaGuard: false, renderWidth: 64, renderHeight: 64,
+                sourceWidth: histogramSourceWidth, sourceHeight: histogramSourceHeight, tonalView: 4,
+            });
+            drawDevelopBase(fbo, 64, 64);
+            gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, tonalHistogramPixels);
+            tonalEditor.readHistogram(tonalHistogramPixels);
+        }
         // Scope readback always measures the clean image without the clipping
         // preview, and it stays on the base pass: the Detail stage is a spatial
         // effect and the distribution is what the scopes are for.
@@ -5635,6 +5759,24 @@ function renderWebGL() {
     if (gl.canvas.height !== renderTarget.height) gl.canvas.height = renderTarget.height;
     const renderWidth = Math.max(1, gl.drawingBufferWidth || gl.canvas.width);
     const renderHeight = Math.max(1, gl.drawingBufferHeight || gl.canvas.height);
+    if (originalNegativeView) {
+        applyDevelopUniforms({
+            cropRect: sourcePass.passCrop, scopeWarning: 0, alphaGuard: false,
+            renderWidth, renderHeight, sourceWidth: proxyWidth, sourceHeight: proxyHeight,
+            negativeView: true,
+        });
+        drawDevelopBase(null, renderWidth, renderHeight);
+        return;
+    }
+    if (tonalEditor.mask && proxyHasAnalyzedBase) {
+        applyDevelopUniforms({
+            cropRect: sourcePass.passCrop, scopeWarning: 0, alphaGuard: false,
+            renderWidth, renderHeight, sourceWidth: sourcePass.sourcePassWidth,
+            sourceHeight: sourcePass.sourcePassHeight, tonalView: tonalEditor.mask,
+        });
+        drawDevelopBase(null, renderWidth, renderHeight);
+        return;
+    }
     renderDevelopFrame(
         'preview',
         null,
@@ -6134,6 +6276,7 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         currentBaseDensity[2] = headerBaseDensity[2];
         if (!currentBaseColor) currentBaseColor = baseColorFromDensity(currentBaseDensity);
         currentProxyDomain = headerDomain;
+        updateFilmBaseControls();
         migrateRetiredSprocketTargetColor();
         // A proxy is a clear, linear negative until Auto Invert explicitly
         // computes and persists the film-base estimate. Do not clear the
@@ -6225,6 +6368,11 @@ function updateUIFromParams(params, geom) {
     sliders.expb.el.value = params.exp_b;
     if (params.highlights !== undefined) sliders.highlights.el.value = params.highlights;
     if (params.shadows !== undefined) sliders.shadows.el.value = params.shadows;
+    tonalEditor.restore(params.tonal_balance);
+    manualFilmBase = params.manual_film_base || null;
+    lensCorrection = { ...defaultLensCorrection, ...params.lens_correction };
+    restoreLensControls();
+    setFilmBaseView(false);
     const restoredCurves = NexFilmToneCurve.curvesFromParams(params);
     if (JSON.stringify(restoredCurves) !== JSON.stringify(curvePoints)) {
         curvePoints = restoredCurves;
@@ -10274,9 +10422,9 @@ function updateCanvasTransform(w, h) {
     if (h) currentImageHeight = h;
     const cw = currentImageWidth;
     const ch = currentImageHeight;
-    const orientedSize = NexFilmGeometry.getOrientedDimensions(cw, ch, current_geom);
+    const orientedSize = originalNegativeView ? { width: cw, height: ch } : NexFilmGeometry.getOrientedDimensions(cw, ch, current_geom);
     const viewport = getPreviewViewportSize();
-    const displayFrame = currentDisplayFrame(cw, ch, viewport);
+    const displayFrame = originalNegativeView ? { width: 1, height: 1 } : currentDisplayFrame(cw, ch, viewport);
 
     canvasWrapper.style.overflow = 'hidden';
     previewCanvas.style.position = 'absolute';
@@ -11778,7 +11926,7 @@ btnAutoColorRoll.addEventListener('click', async () => {
 });
 
 function updateDevelopSamplingCursor() {
-    const cursor = isSprocketPickerActive || isEyedropperActive ? 'crosshair' : '';
+    const cursor = isSprocketPickerActive || isEyedropperActive || filmBasePicker ? 'crosshair' : '';
     (previewViewport || canvasWrapper.parentElement).style.cursor = cursor;
     canvasWrapper.style.cursor = cursor;
     previewCanvas.style.cursor = cursor;
@@ -11817,7 +11965,7 @@ btnSprocketPicker.addEventListener('click', () => {
     setSprocketPickerActive(!isSprocketPickerActive);
 });
 
-async function showConfirm(message) {
+async function showConfirm(message, confirmLabel = i18nText('actions.reset')) {
     return new Promise(resolve => {
         const overlay = document.createElement('div');
         overlay.className = 'fixed inset-0 bg-black/80 flex items-center justify-center z-50 backdrop-blur-sm';
@@ -11827,7 +11975,7 @@ async function showConfirm(message) {
                 <p class="text-zinc-400 text-sm mb-6">${i18n?.translateLegacy(message) ?? message}</p>
                 <div class="flex justify-end gap-3">
                     <button id="btn-confirm-cancel" class="px-4 py-2 text-xs font-bold tracking-wider uppercase bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded transition-colors">${i18nText('actions.cancel')}</button>
-                    <button id="btn-confirm-ok" class="px-4 py-2 text-xs font-bold tracking-wider uppercase bg-red-900/50 hover:bg-red-800/60 border border-red-700/50 text-white rounded transition-colors">${i18nText('actions.reset')}</button>
+                    <button id="btn-confirm-ok" class="px-4 py-2 text-xs font-bold tracking-wider uppercase bg-red-900/50 hover:bg-red-800/60 border border-red-700/50 text-white rounded transition-colors">${confirmLabel}</button>
                 </div>
             </div>
         `;
@@ -11952,6 +12100,9 @@ btnResetColor.addEventListener('click', async () => {
     sliders.highlights.el.value = 0;
     sliders.shadows.el.value = 0;
     sliders.lutOpacity.el.value = 1;
+    tonalEditor.restore(null);
+    manualFilmBase = null;
+    setFilmBaseView(false);
     // Reset clears the whole colour grade, so the curve and the Detail module
     // go back to their neutral state with it.
     curvePoints = NexFilmToneCurve.defaultCurveState();
@@ -12022,6 +12173,270 @@ btnResetColor.addEventListener('click', async () => {
 });
 
 function getRenderRect() { return canvasWrapper.getBoundingClientRect(); }
+
+const filmBaseViewButton = document.getElementById('film-base-negative');
+const filmBasePointButton = document.getElementById('film-base-point');
+const filmBaseRegionButton = document.getElementById('film-base-region');
+const filmBaseResetButton = document.getElementById('film-base-reset');
+const filmBaseLock = document.getElementById('film-base-lock');
+const filmBaseReadout = document.getElementById('film-base-readout');
+const filmBaseSwatch = document.getElementById('film-base-swatch');
+const filmBaseBox = document.createElement('div');
+filmBaseBox.className = 'film-base-box';
+filmBaseBox.hidden = true;
+canvasWrapper.append(filmBaseBox);
+
+function currentFilmBaseDomain() {
+    return currentCameraNativeDisplay ? 'camera_native' : currentProxyDomain;
+}
+
+function updateFilmBaseControls() {
+    const locked = !!manualFilmBase?.locked;
+    filmBaseLock.checked = locked;
+    filmBaseLock.disabled = !manualFilmBase;
+    filmBaseResetButton.disabled = !manualFilmBase;
+    filmBasePointButton.disabled = locked;
+    filmBaseRegionButton.disabled = locked;
+    filmBaseSwatch.hidden = !manualFilmBase;
+    const domain = currentFilmBaseDomain();
+    filmBaseReadout.textContent = manualFilmBase
+        ? (domain && manualFilmBase.domain !== domain
+            ? i18nText('filmBase.stale')
+            : 'RGB ' + manualFilmBase.rgb.map(value => value.toFixed(3)).join(' / '))
+        : '';
+    if (manualFilmBase) {
+        const display = manualFilmBase.rgb.map(value => Math.round(Math.pow(value, 1 / 2.2) * 255)).join(',');
+        filmBaseSwatch.style.backgroundColor = 'rgb(' + display + ')';
+        filmBaseSwatch.style.display = 'inline-block';
+    } else {
+        filmBaseSwatch.style.display = 'none';
+    }
+}
+
+function setFilmBaseView(open, picker = null) {
+    if (open && (!activeId || !activeProxyIsFull || isCropMode || isCalibrationMode)) return;
+    const changed = originalNegativeView !== open;
+    originalNegativeView = open;
+    filmBasePicker = picker;
+    filmBaseDrag = null;
+    filmBaseSampleSerial++;
+    filmBaseBox.hidden = true;
+    filmBaseViewButton.setAttribute('aria-pressed', String(open));
+    filmBaseViewButton.dataset.i18n = open ? 'filmBase.positive' : 'filmBase.negative';
+    filmBaseViewButton.textContent = i18nText(filmBaseViewButton.dataset.i18n);
+    filmBasePointButton.classList.toggle('is-active', picker === 'point');
+    filmBaseRegionButton.classList.toggle('is-active', picker === 'region');
+    updateDevelopSamplingCursor();
+    updateFilmBaseControls();
+    if (changed) {
+        resetDevelopViewTransform();
+        updateCanvasTransform();
+        requestRender();
+    }
+}
+
+filmBaseViewButton.addEventListener('click', () => setFilmBaseView(!originalNegativeView));
+for (const [button, picker] of [[filmBasePointButton, 'point'], [filmBaseRegionButton, 'region']]) {
+    button.addEventListener('click', () => {
+        setFilmBaseView(true, picker);
+        if (filmBasePicker === picker) showToast(i18nText('filmBase.hint'), 'info');
+    });
+}
+filmBaseResetButton.addEventListener('click', () => {
+    if (!activeId || !manualFilmBase) return;
+    pushUndoState();
+    manualFilmBase = null;
+    setFilmBaseView(false);
+    scheduleBackendSync('manual_film_base');
+    requestRender();
+});
+filmBaseLock.addEventListener('change', () => {
+    if (!activeId || !manualFilmBase) return;
+    pushUndoState();
+    manualFilmBase = { ...manualFilmBase, locked: filmBaseLock.checked };
+    setFilmBaseView(originalNegativeView);
+    scheduleBackendSync('manual_film_base');
+});
+
+function filmBaseCoordinates(event) {
+    const rect = getRenderRect();
+    const unit = value => Math.max(0, Math.min(1, value));
+    return [unit((event.clientX - rect.left) / rect.width), unit((event.clientY - rect.top) / rect.height)];
+}
+
+canvasWrapper.addEventListener('pointerdown', event => {
+    if (!originalNegativeView || !filmBasePicker || event.button !== 0) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    filmBaseDrag = filmBaseCoordinates(event);
+    canvasWrapper.setPointerCapture(event.pointerId);
+}, true);
+canvasWrapper.addEventListener('pointermove', event => {
+    if (!filmBaseDrag || filmBasePicker !== 'region') return;
+    event.stopImmediatePropagation();
+    const [x0, y0] = filmBaseDrag;
+    const [x1, y1] = filmBaseCoordinates(event);
+    filmBaseBox.hidden = false;
+    filmBaseBox.style.left = Math.min(x0, x1) * 100 + '%';
+    filmBaseBox.style.top = Math.min(y0, y1) * 100 + '%';
+    filmBaseBox.style.width = Math.abs(x0 - x1) * 100 + '%';
+    filmBaseBox.style.height = Math.abs(y0 - y1) * 100 + '%';
+}, true);
+canvasWrapper.addEventListener('pointercancel', () => {
+    filmBaseDrag = null;
+    filmBaseBox.hidden = true;
+});
+canvasWrapper.addEventListener('pointerup', async event => {
+    if (!filmBaseDrag) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const end = filmBaseCoordinates(event);
+    const start = filmBasePicker === 'point' ? end : filmBaseDrag;
+    filmBaseDrag = null;
+    filmBaseBox.hidden = true;
+    const id = activeId;
+    const serial = ++filmBaseSampleSerial;
+    try {
+        const sample = await invoke('sample_frame_film_base', { id, region: [...start, ...end] });
+        if (serial !== filmBaseSampleSerial || id !== activeId) return;
+        pushUndoState();
+        manualFilmBase = sample;
+        setFilmBaseView(false);
+        scheduleBackendSync('manual_film_base');
+        requestRender();
+        if (!proxyHasAnalyzedBase) await runAutoInvert();
+    } catch (error) {
+        if (serial === filmBaseSampleSerial && id === activeId) {
+            console.debug('Film-base sampling:', error);
+            showToast(i18nText('filmBase.invalid'), 'error');
+        }
+    }
+}, true);
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && originalNegativeView) setFilmBaseView(false);
+});
+updateFilmBaseControls();
+
+const lensPanel = document.getElementById('inspector-lens');
+const lensStatus = document.getElementById('lens-status');
+const lensApply = document.getElementById('lens-apply');
+const lensFields = Object.fromEntries(Object.entries({
+    enabled: 'enabled', camera: 'camera', lens: 'model', focal: 'focal', aperture: 'aperture',
+    distance: 'distance', distortion: 'distortion', tca: 'tca', vignetting: 'vignetting',
+}).map(([key, id]) => [key, document.getElementById('lens-' + id)]));
+let lensXmlDraft = null;
+let lensInspection = 0;
+
+function readLensControls() {
+    const result = { xml: lensXmlDraft };
+    for (const [key, field] of Object.entries(lensFields)) {
+        if (field.type === 'checkbox') result[key] = field.checked;
+        else if (field.type === 'number') result[key] = field.value ? field.valueAsNumber : null;
+        else result[key] = field.value.trim();
+    }
+    return result;
+}
+
+function restoreLensControls() {
+    lensXmlDraft = lensCorrection.xml;
+    for (const [key, field] of Object.entries(lensFields)) {
+        if (field.type === 'checkbox') field.checked = lensCorrection[key];
+        else field.value = lensCorrection[key] ?? '';
+    }
+    lensStatus.textContent = '';
+    if (lensPanel.open) void refreshLensStatus();
+}
+
+async function refreshLensStatus(settings = readLensControls()) {
+    if (!activeId) return null;
+    const id = activeId;
+    const request = ++lensInspection;
+    try {
+        const status = await invoke('inspect_lens_profile', { id, settings });
+        if (id !== activeId || request !== lensInspection) return null;
+        const meta = status.metadata;
+        const options = {
+            'lens-camera-list': status.cameras,
+            'lens-model-list': status.lenses,
+        };
+        for (const [name, values] of Object.entries(options)) {
+            const list = document.getElementById(name);
+            if (list.dataset.source === status.source && list.options.length) continue;
+            list.replaceChildren(...values.map(value => {
+                const option = document.createElement('option');
+                option.value = value;
+                return option;
+            }));
+            list.dataset.source = status.source;
+        }
+        lensFields.camera.placeholder = status.camera || i18nText('lens.auto');
+        lensFields.lens.placeholder = status.lens || i18nText('lens.auto');
+        lensFields.focal.placeholder = meta.focal ?? '';
+        lensFields.aperture.placeholder = meta.aperture ?? '';
+        lensFields.distance.placeholder = meta.distance ?? '';
+        const measurements = [
+            meta.focal && meta.focal + ' mm', meta.aperture && 'f/' + meta.aperture,
+            meta.distance && meta.distance + ' m',
+        ].filter(Boolean);
+        const available = ['lens.distortion', 'lens.tca', 'lens.vignetting']
+            .filter((_, index) => status.available[index]).map(key => i18nText(key)).join(' / ');
+        const matchLabels = { automatic: 'lens.automatic', manual: 'lens.manual', unavailable: 'lens.unavailable',
+            unmatched: 'lens.unmatched', needsFocal: 'lens.needsFocal' };
+        lensStatus.textContent = [
+            i18nText(matchLabels[status.status] || 'lens.unmatched') + ' · ' + status.source,
+            [meta.make, meta.camera, meta.lens, ...measurements].filter(Boolean).join(' · '),
+            available && i18nText('lens.available') + ' · ' + available,
+        ].filter(Boolean).join('\n');
+        return status;
+    } catch (error) {
+        if (id === activeId && request === lensInspection) lensStatus.textContent = String(error);
+        return null;
+    }
+}
+
+lensPanel.addEventListener('toggle', () => { if (lensPanel.open) void refreshLensStatus(); });
+Object.values(lensFields).forEach(field => field.addEventListener('change', () => { void refreshLensStatus(); }));
+document.getElementById('lens-import').addEventListener('click', async () => {
+    const id = activeId;
+    if (!id) return;
+    const path = await invoke('open_lens_xml_dialog');
+    if (!path || activeId !== id) return;
+    lensXmlDraft = path;
+    lensFields.camera.value = lensFields.lens.value = '';
+    await refreshLensStatus();
+});
+document.getElementById('lens-bundled').addEventListener('click', () => {
+    lensXmlDraft = null;
+    lensFields.camera.value = lensFields.lens.value = '';
+    void refreshLensStatus();
+});
+lensApply.addEventListener('click', async () => {
+    const id = activeId;
+    if (!id || !Object.values(lensFields).every(field => field.reportValidity())) return;
+    const token = currentImageRequestToken;
+    const settings = readLensControls();
+    lensApply.disabled = true;
+    try {
+        const status = await refreshLensStatus(settings);
+        if (!status || activeId !== id || token !== currentImageRequestToken) return;
+        if (settings.enabled && !['automatic', 'manual'].includes(status.status)) return;
+        if (Object.keys(settings).every(key => settings[key] === lensCorrection[key])) return;
+        await flushPendingBackendSync();
+        if (activeId !== id || token !== currentImageRequestToken) return;
+        pushUndoState();
+        if (settings.enabled || lensCorrection.enabled) manualFilmBase = null;
+        lensCorrection = settings;
+        setFilmBaseView(false);
+        await updateBackendParams(id, saveCurrentState());
+        if (activeId !== id || token !== currentImageRequestToken) return;
+        await reloadDevelopProxy(current_geom, { expectedId: id, expectedToken: token, showLoading: true, prepare: true });
+        requestThumbnailSync();
+    } catch (error) {
+        if (activeId === id) showToast(String(error), 'error');
+    } finally {
+        lensApply.disabled = false;
+    }
+});
 
 function updateCropOverlay() {
     if (!isCropMode) return;
@@ -12275,12 +12690,20 @@ function closeBatchApplyModal() {
     batchApplyModal.classList.add('opacity-0', 'pointer-events-none');
 }
 
-batchApplyButtons.forEach(button => button.addEventListener('click', () => {
+const batchModuleInputs = Array.from(document.querySelectorAll('#workflow-sync-modules input'));
+function openWorkflowSync(fromFilmArea) {
     if (!activeId) return;
+    document.querySelector('input[name="batch-target"][value="roll-unprocessed"]').checked = true;
+    for (const input of batchModuleInputs) {
+        input.checked = input.value === (fromFilmArea ? 'film_area' : 'tonal_balance');
+        if (input.value === 'manual_film_base') input.disabled = !manualFilmBase?.locked;
+    }
     refreshBatchTargetCounts();
     batchApplyModal.classList.remove('opacity-0', 'pointer-events-none');
     setTimeout(() => batchApplyModalContent.classList.remove('scale-95'), 10);
-}));
+}
+batchApplyButtons.forEach(button => button.addEventListener('click', () => openWorkflowSync(true)));
+document.getElementById('workflow-sync').addEventListener('click', () => openWorkflowSync(false));
 
 btnCloseBatchApply.addEventListener('click', closeBatchApplyModal);
 btnCancelBatchApply.addEventListener('click', closeBatchApplyModal);
@@ -12294,21 +12717,28 @@ btnConfirmBatchApply.addEventListener('click', async () => {
         return;
     }
 
+    const modules = batchModuleInputs.filter(input => input.checked).map(input => input.value);
+    if (!modules.length) {
+        showToast(i18nText('batch.modulesRequired'), 'info');
+        return;
+    }
+    if (modules.includes('film_area')) modules.push('base_color');
+    if (modules.includes('manual_film_base') && !await showConfirm(i18nText('batch.lockedBaseConfirm'), i18nText('common.apply'))) return;
+    if (source.id !== activeId) return;
+
     const previousLabel = btnConfirmBatchApply.textContent;
     btnConfirmBatchApply.disabled = true;
     btnConfirmBatchApply.textContent = i18nText('common.applying');
     try {
         // Batch Apply is an explicit commit point: persist the current draft
         // before the backend transaction reads its geometry as the source.
-        if (isCalibrationMode && Array.isArray(calibrationPoints)) {
+        if (modules.includes('film_area') && isCalibrationMode && Array.isArray(calibrationPoints)) {
             current_geom.calibration_points = calibrationPoints.map(point => [...point]);
             current_geom.calibration_confirmed = true;
         }
-        await persistGeometryQueued(activeId, current_geom);
-        // Batch Apply always carries the frame's Film Area and film base. The
-        // display endpoints stay with Copy Settings, so there is nothing to
-        // choose here.
-        const modules = ['film_area', 'base_color'];
+        await flushPendingBackendSync();
+        if (source.id !== activeId) return;
+        if (modules.includes('film_area')) await persistGeometryQueued(activeId, current_geom);
         const result = await invoke('batch_copy_settings', {
             source: {
                 roll_id: source.roll_id || 'LOOSE_DEFAULT',
@@ -12321,7 +12751,14 @@ btnConfirmBatchApply.addEventListener('click', async () => {
             modules
         });
         closeBatchApplyModal();
-        showToast(i18nText('batch.appliedWithOwnBase', { count: result.updated }), "success");
+        for (const target of targets) {
+            imageStates.delete(target.id);
+            proxyCache.delete(target.id);
+            readyProxyIds.delete(target.id);
+        }
+        const message = modules.length === 2 && modules.includes('film_area')
+            ? 'batch.appliedWithOwnBase' : 'batch.appliedSettings';
+        showToast(i18nText(message, { count: result.updated }), "success");
     } catch (error) {
         console.error('Batch Apply failed', error);
         showToast("Batch Apply failed: " + error, "error");
@@ -12503,6 +12940,9 @@ btnPasteSettings.addEventListener('click', async () => {
     const settings = new Set(copiedSettings.settings || copiedSettings.modules);
 
     const geometryChanged = ['crop', 'rotateFlip', 'perspective'].some(setting => settings.has(setting));
+    if (settings.has('lensCorrection') && JSON.stringify(nextParams.lens_correction) !== JSON.stringify(previousParams.lens_correction)) {
+        nextParams.manual_film_base = null;
+    }
     const sourceWasInverted = copiedSettings.extra?.invert_active !== false;
     const wasKeepingRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
     let filmBaseNotice = null;
@@ -12525,6 +12965,8 @@ btnPasteSettings.addEventListener('click', async () => {
         await updateBackendParams(targetId, synchronizedParams);
         if (!targetIsCurrent()) return;
         if (geometryChanged) await persistGeometryQueued(targetId, nextGeom);
+        if (!targetIsCurrent()) return;
+        if (settings.has('lensCorrection')) await reloadDevelopProxy(nextGeom, { expectedId: targetId, expectedToken: targetToken, prepare: true });
         if (!targetIsCurrent()) return;
         if (settings.has('filmBase') && copiedSettings.extra?.base_density && sourceWasInverted) {
             // The film base belongs to one frame's own clear film. A base

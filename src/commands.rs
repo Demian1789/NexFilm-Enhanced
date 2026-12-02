@@ -10897,6 +10897,79 @@ pub async fn switch_active_image(
     })
 }
 
+// Capture Corrected already uses an open-gate/flat reference, and the linear
+// DNG route may apply embedded OpcodeList2 corrections during decode.
+fn external_lens_supported(path: &str, capture_corrected: bool) -> bool {
+    is_raw_extension(path)
+        && !capture_corrected
+        && !(is_dng_extension(path)
+            && dng_linear_raw_directory(path)
+                .is_some_and(|directory| directory.opcode_list2.is_some()))
+}
+
+fn lens_proxy_key(key: String, settings: &crate::lens_correction::LensCorrection) -> String {
+    if settings.enabled {
+        let serialized = serde_json::to_string(settings).unwrap_or_default();
+        format!("{key}|lensfun:{serialized}")
+    } else {
+        key
+    }
+}
+
+fn export_lens(
+    path: &str,
+    params: &TuningParams,
+    capture_corrected: bool,
+) -> Result<Option<crate::lens_correction::ResolvedLens>, String> {
+    if !params.lens_correction.enabled || !external_lens_supported(path, capture_corrected) {
+        return Ok(None);
+    }
+    crate::lens_correction::resolve(path, &params.lens_correction, true, false)
+        .map(|(_, correction)| correction)
+}
+
+async fn inspect_lens_profile_inner(
+    path: String,
+    effective_contract: ProcessingContract,
+    settings: crate::lens_correction::LensCorrection,
+) -> Result<crate::lens_correction::LensStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let supported = external_lens_supported(
+            &path,
+            effective_contract == ProcessingContract::CaptureCorrectedV11,
+        );
+        crate::lens_correction::resolve(&path, &settings, supported, true).map(|(status, _)| status)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn inspect_lens_profile(
+    id: String,
+    settings: crate::lens_correction::LensCorrection,
+    state: State<'_, EngineState>,
+) -> Result<crate::lens_correction::LensStatus, String> {
+    let (path, contract) = {
+        let entry = state.items.get(&id).ok_or("Image ID not found")?;
+        let item = read_lock(entry.value());
+        (
+            item.file_path.clone(),
+            item.effective_pipeline_state().contract,
+        )
+    };
+    inspect_lens_profile_inner(path, contract, settings).await
+}
+
+#[tauri::command]
+pub async fn open_lens_xml_dialog() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .add_filter("Lensfun XML", &["xml"])
+        .pick_file()
+        .await
+        .map(|file| file.path().to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 pub async fn prepare_proxy(
     id: String,
@@ -10918,6 +10991,7 @@ pub async fn prepare_proxy(
         previous_runtime_frame_base,
         previous_runtime_frame_highlight,
         previous_analysis_complete,
+        lens_settings,
     ) = {
         let item = read_lock(&item_arc);
         if std::fs::File::open(&item.file_path).is_err() {
@@ -10945,6 +11019,7 @@ pub async fn prepare_proxy(
                 &item.base_color,
                 &item.geom,
             ),
+            item.params.lens_correction.clone(),
         )
     };
     let mut persisted_state = initial_persisted_state.clone();
@@ -10997,10 +11072,13 @@ pub async fn prepare_proxy(
     let use_smart_auto_compatibility_proxy = initial_resolution.resolved_path
         == ProcessingContract::SmartAutoProPhotoV11
         && is_smart_auto_compatibility(&persisted_state);
-    let initial_resolution_key = proxy_runtime_key(
-        &resolution_key(&initial_resolution),
-        use_smart_auto_compatibility_proxy,
-        &analysis_geometry,
+    let initial_resolution_key = lens_proxy_key(
+        proxy_runtime_key(
+            &resolution_key(&initial_resolution),
+            use_smart_auto_compatibility_proxy,
+            &analysis_geometry,
+        ),
+        &lens_settings,
     );
     let preserve_analyzed_upgrade = resolution_upgrade_preserves_analysis(
         current_long_edge,
@@ -11253,6 +11331,33 @@ pub async fn prepare_proxy(
         .await
         .map_err(|e| e.to_string())??;
 
+    let prepared = if lens_settings.enabled
+        && external_lens_supported(&file_path, prepared.capture_corrected.is_some())
+    {
+        let path = file_path.clone();
+        let settings = lens_settings.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut prepared = prepared;
+            if let Some(lens) = crate::lens_correction::resolve(&path, &settings, true, false)?.1 {
+                if use_smart_auto_compatibility_proxy {
+                    lens.apply_u16(&mut prepared.transport, &settings);
+                    prepared.prophoto_estimate =
+                        Some(srgb_proxy_u16_to_prophoto_f32(&prepared.transport));
+                } else if let Some(estimate) = &mut prepared.prophoto_estimate {
+                    lens.apply(estimate, &settings);
+                    prepared.transport = prophoto_estimate_to_transport_proxy(estimate);
+                } else {
+                    lens.apply_u16(&mut prepared.transport, &settings);
+                }
+            }
+            Ok::<_, String>(prepared)
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    } else {
+        prepared
+    };
+
     let final_resolution = if let Some(reason) = prepared.fallback_reason.clone() {
         resolve_image_pipeline(&persisted_state, roll, &profiles, &file_path, Some(reason))
     } else {
@@ -11264,7 +11369,8 @@ pub async fn prepare_proxy(
         &analysis_geometry,
     );
     let preserve_analyzed_upgrade = preserve_analyzed_upgrade
-        && cached_resolution_key.as_deref() == Some(final_resolution_key.as_str());
+        && cached_resolution_key.as_deref()
+            == Some(lens_proxy_key(final_resolution_key.clone(), &lens_settings).as_str());
     // The roll anchors describe the film, not the scanner exposure of this
     // frame. Measure the frame's own film base so mask removal stays exact, and
     // how much of the film span its scene actually reaches so the print is not
@@ -11356,7 +11462,10 @@ pub async fn prepare_proxy(
     let loaded_long_edge = prepared.transport.width().max(prepared.transport.height());
     let (retained_long_edge, pipeline_state) = {
         let mut item = write_lock(&item_arc);
-        let reconciled = reconcile_prepared_proxy_state(
+        if item.params.lens_correction != lens_settings {
+            return Err("Lens settings changed during preview preparation".into());
+        }
+        let mut reconciled = reconcile_prepared_proxy_state(
             &item,
             &initial_persisted_state,
             &analysis_geometry,
@@ -11377,6 +11486,7 @@ pub async fn prepare_proxy(
             scanner_profile_resolved,
             prepared.fallback_reason.as_deref(),
         );
+        reconciled.resolution_key = lens_proxy_key(reconciled.resolution_key, &lens_settings);
         // Legacy and loose Smart Auto compatibility keep the historical
         // linear-sRGB u16 source; anchored Smart Auto and Capture Corrected
         // additionally retain their domain-typed f32 analysis source.
@@ -12071,6 +12181,74 @@ fn remeasure_inherited_film_base(item: &mut FilmItem) -> Result<bool, String> {
     let confidence = format!("{:.3}", estimate.confidence);
     install_film_base(item, estimate.density, estimate.source, &confidence, true)?;
     Ok(true)
+}
+
+fn film_base_input_domain(state: &PipelineState) -> &'static str {
+    if state.contract == ProcessingContract::CaptureCorrectedV11 {
+        "relative_transmission_rgb"
+    } else if state.contract == ProcessingContract::LegacyV1 || is_smart_auto_compatibility(state) {
+        "legacy_linear_srgb"
+    } else if state
+        .processing_report
+        .camera_to_display
+        .and_then(camera_display_matrix)
+        .is_some()
+    {
+        "camera_native"
+    } else {
+        "prophoto_estimate"
+    }
+}
+
+#[tauri::command]
+pub async fn sample_frame_film_base(
+    id: String,
+    region: [f32; 4],
+    state: State<'_, EngineState>,
+) -> Result<crate::film_base_sample::FilmBaseSample, String> {
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    tokio::task::spawn_blocking(move || {
+        let item = read_lock(&item_arc);
+        let domain = film_base_input_domain(item.effective_pipeline_state());
+        let missing = "The full negative is still loading.";
+        let rgb = match domain {
+            "relative_transmission_rgb" => {
+                let image = item.relative_transmission_proxy.as_ref().ok_or(missing)?;
+                let quality = item.relative_transmission_quality.as_ref().ok_or(missing)?;
+                crate::film_base_sample::sample(image.width(), image.height(), region, |x, y| {
+                    let index = (y * image.width() + x) as usize;
+                    (quality.valid.get(index).copied().unwrap_or(false)
+                        && !quality.flags.get(index).is_some_and(|flags| {
+                            flags.contains(&crate::raw_backend::QualityFlag::SaturatedSample)
+                        }))
+                    .then(|| image.get_pixel(x, y).0)
+                })?
+            }
+            "legacy_linear_srgb" => {
+                let image = item.proxy_image.as_ref().ok_or(missing)?;
+                crate::film_base_sample::sample(image.width(), image.height(), region, |x, y| {
+                    Some(image.get_pixel(x, y).0.map(|v| v as f32 / 65535.0))
+                })?
+            }
+            _ => {
+                let image = item.prophoto_estimate_proxy.as_ref().ok_or(missing)?;
+                crate::film_base_sample::sample(image.width(), image.height(), region, |x, y| {
+                    Some(image.get_pixel(x, y).0)
+                })?
+            }
+        };
+        Ok(crate::film_base_sample::FilmBaseSample {
+            rgb,
+            region,
+            domain: domain.into(),
+            locked: false,
+            capture_key: is_raw_extension(&item.file_path)
+                .then(|| crate::lens_correction::capture_signature(&item.file_path))
+                .flatten(),
+        })
+    })
+    .await
+    .map_err(|error| format!("Film-base sampling worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -13757,7 +13935,15 @@ pub async fn batch_copy_settings(
     .await
     .map_err(|error| format!("Batch settings worker failed: {error}"))??;
 
-    if commit.geometry.is_some() || !commit.inherited_targets.is_empty() {
+    if commit.geometry.is_some()
+        || !commit.inherited_targets.is_empty()
+        || !commit.tuning.is_empty()
+    {
+        let tuning: HashMap<_, _> = commit
+            .tuning
+            .into_iter()
+            .map(|(key, params)| ((key.roll_id, normalize_path(&key.file_path)), params))
+            .collect();
         let updated = commit
             .result
             .targets
@@ -13778,6 +13964,14 @@ pub async fn batch_copy_settings(
             let mut item = write_lock(&item_arc);
             let key = (item.roll_id.clone(), normalize_path(&item.file_path));
             if updated.contains(&key) {
+                if let Some(params) = tuning.get(&key) {
+                    if item.params.lens_correction != params.lens_correction {
+                        item.runtime_pipeline_key = None;
+                    }
+                    item.params = params.clone();
+                    item.pristine_proxy = None;
+                    item.rendered_thumbnail_base64 = None;
+                }
                 if let Some(geometry) = commit.geometry.as_ref() {
                     let previous_geometry = item.geom.clone();
                     if let Err(error) = apply_batch_geometry_to_item(
@@ -13989,6 +14183,10 @@ pub async fn update_tuning_parameters(
             return Err("Image does not belong to the requested roll".into());
         }
         persist_tuning_parameters(&roll_id, &item.file_path, &params)?;
+        if item.params.lens_correction != params.lens_correction {
+            item.runtime_pipeline_key = None;
+            item.pristine_proxy = None;
+        }
         if item.params.film_mode != params.film_mode {
             item.pristine_proxy = None;
         }
@@ -15024,6 +15222,12 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             params.film_mode.clone(),
         )
     };
+    let pipeline = pipeline.with_manual_base(
+        params
+            .manual_film_base
+            .as_ref()
+            .and_then(|sample| sample.density(film_base_input_domain(pipeline_state))),
+    );
     let smart_auto_to_srgb = smart_auto_compatibility
         .then(|| linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb));
     let camera_native_matrix = (pipeline_state.contract != ProcessingContract::LegacyV1
@@ -15070,6 +15274,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
         trim_density_endpoints(d_min, d_max, density_min_offset, density_max_offset);
     // The Tone Curve sits between the Printer Lights and the Aesthetics stage,
     // so it reads the display-referred print and hands the graded value on.
+    let has_tonal_balance = params.film_mode == FilmMode::Color && params.tonal_balance.is_active();
     let tone_curves = ToneCurveSet::new(
         &params.curve.curve_rgb,
         &params.curve.curve_red,
@@ -15204,6 +15409,11 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 )
             } else {
                 (0.0, 0.0, 0.0)
+            };
+            let normalized = if has_tonal_balance {
+                params.tonal_balance.apply(normalized)
+            } else {
+                normalized
             };
             let normalized = tone_curves.apply(normalized);
             let post_gamma_highlights = if modern_pipeline {
@@ -16731,6 +16941,9 @@ fn render_contact_sheet_snapshot(
         || is_smart_auto_compatibility(&snapshot.pipeline_state)
     {
         let mut transformed = decode_export_source(&snapshot.file_path)?;
+        if let Some(lens) = export_lens(&snapshot.file_path, &params, false)? {
+            lens.apply_u16(&mut transformed, &params.lens_correction);
+        }
         if geom.angle.abs() > 0.01 {
             let angle_rad = geom.angle.to_radians();
             let (width, height) = transformed.dimensions();
@@ -16812,7 +17025,10 @@ fn render_contact_sheet_snapshot(
                 )
                 .map(|(estimate, matrix)| (estimate, None, matrix))
             }?;
-        let (input, quality_mask, camera_to_display) = decoded_f32;
+        let (mut input, quality_mask, camera_to_display) = decoded_f32;
+        if let Some(lens) = export_lens(&snapshot.file_path, &params, quality_mask.is_some())? {
+            lens.apply(&mut input, &params.lens_correction);
+        }
         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
         render_f32_shader_equivalent(
             &input,
@@ -17356,7 +17572,7 @@ pub async fn batch_export_images(
                             )
                             .map(|(estimate, matrix)| (estimate, None, matrix))
                         };
-                        let (input, quality_mask, camera_to_display) = match decoded_f32 {
+                        let (mut input, quality_mask, camera_to_display) = match decoded_f32 {
                             Ok(decoded) => decoded,
                             Err(error) => {
                                 lock_mutex(&failures).push(modern_export_failure(
@@ -17379,6 +17595,15 @@ pub async fn batch_export_images(
                         // The export decodes the frame again, so its own decode
                         // decides the display basis rather than a record that
                         // may predate the frame's first camera-native decode.
+                        match export_lens(&file_path, params, quality_mask.is_some()) {
+                            Ok(Some(lens)) => lens.apply(&mut input, &params.lens_correction),
+                            Ok(None) => {},
+                            Err(error) => {
+                                lock_mutex(&failures).push(modern_export_failure("lens", &file_path, error));
+                                finish_export_frame("lens", &snapshot.id);
+                                return;
+                            }
+                        }
                         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
                         let rendered_display = render_f32_shader_equivalent(
                             &input,
@@ -17449,6 +17674,15 @@ pub async fn batch_export_images(
                     }
 
                     let mut transformed = original;
+                    match export_lens(&file_path, params, false) {
+                        Ok(Some(lens)) => lens.apply_u16(&mut transformed, &params.lens_correction),
+                        Ok(None) => {},
+                        Err(error) => {
+                            lock_mutex(&failures).push(modern_export_failure("lens", &file_path, error));
+                            finish_export_frame("lens", &snapshot.id);
+                            return;
+                        }
+                    }
 
                     if geom_owned.angle.abs() > 0.01 {
                         let angle_rad = geom_owned.angle.to_radians();
