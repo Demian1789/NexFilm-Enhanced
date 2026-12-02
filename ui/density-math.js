@@ -60,7 +60,18 @@
         };
     }
 
+    function filmBaseColorShift(sampleDensity, low, high) {
+        const spans = high.map((value, i) => value - low[i]);
+        if (!spans.every(span => Number.isFinite(span) && span > 1e-4)) return [0, 0, 0];
+        const relative = sampleDensity.map((value, i) => (value - low[i]) / spans[i]);
+        const average = densityLuma(relative);
+        const chroma = relative.map(value => value - average);
+        const strength = 0.04 / Math.max(0.04, ...chroma.map(Math.abs));
+        return chroma.map((value, i) => value * strength * spans[i]);
+    }
+
     return {
+        filmBaseColorShift,
         applyStatusMToPrintingDensity,
         getNeutralExposureOffsets,
         trimDensityEndpoints,

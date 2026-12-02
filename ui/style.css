@@ -3915,9 +3915,6 @@ body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
 .updater-secondary-button[hidden] { display: none; }
 
 .tonal-range { display: block; width: 100%; height: auto; touch-action: none; }
-#tonal-controls label { display: grid; grid-template-columns: 1fr 1fr 44px; gap: 6px; align-items: center; }
-#tonal-controls input { min-width: 0; }
-#tonal-controls input[type=number] { background: #252529; color: inherit; }
 #inspector-tonal summary { cursor: pointer; }
 
 #film-base-swatch { width: 14px; height: 14px; border: 1px solid #888; }

@@ -97,13 +97,6 @@ impl FilmPipeline {
         Self::new_prophoto(base_density, exp_offset, mode, state.contract)
     }
 
-    pub(crate) fn with_manual_base(mut self, density: Option<[f32; 3]>) -> Self {
-        if let Some(density) = density {
-            self.base_density = Vector3::from(density);
-        }
-        self
-    }
-
     pub fn contract(&self) -> ProcessingContract {
         self.contract
     }

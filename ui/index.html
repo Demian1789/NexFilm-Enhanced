@@ -804,7 +804,16 @@
                             <div class="tone-curve-frame">
                                 <canvas id="tonal-range" width="440" height="210" class="tonal-range" role="img" aria-label="Tonal ranges" data-i18n-aria-label="tonal.range"></canvas>
                             </div>
-                            <div id="tonal-controls"></div>
+                            <div id="tonal-controls" class="flex flex-col gap-5"></div>
+                            <template id="tonal-slider-template">
+                                <div class="slider-container">
+                                    <div class="flex justify-between items-center mb-2">
+                                        <label class="text-[11px] font-medium text-zinc-300 tracking-wide"></label>
+                                        <span class="text-[10px] font-mono text-zinc-400"></span>
+                                    </div>
+                                    <input type="range" class="w-full custom-range silver-track">
+                                </div>
+                            </template>
                             <label><input id="tonal-luminance" type="checkbox" checked> <span data-i18n="tonal.luminance">Preserve luminance</span></label>
                             <label><input id="tonal-mask" type="checkbox"> <span data-i18n="tonal.mask">Show influence mask</span></label>
                             <div class="tone-curve-footer">

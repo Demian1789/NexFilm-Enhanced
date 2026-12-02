@@ -243,6 +243,25 @@ async function exportTiff(page, id, stem, positions = []) {
         await page.mouse.up();
         await page.waitForFunction(() => !!manualFilmBase && proxyHasAnalyzedBase && !originalNegativeView);
         assert.match(await page.locator('#film-base-readout').innerText(), /RGB/);
+        const filmBaseComparison = await page.evaluate(() => {
+            const readPixel = () => {
+                renderWebGL();
+                const pixel = new Uint8Array(4);
+                gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1,
+                    1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                return Array.from(pixel).slice(0, 3);
+            };
+            const sample = manualFilmBase;
+            const sampled = readPixel();
+            manualFilmBase = null;
+            const automatic = readPixel();
+            manualFilmBase = sample;
+            requestRender();
+            return { automatic, sampled };
+        });
+        const colorDifference = filmBaseComparison.sampled.map((value, i) => value - filmBaseComparison.automatic[i]);
+        assert.ok(colorDifference.some(delta => delta !== 0), JSON.stringify(filmBaseComparison));
+        assert.ok(colorDifference.every(delta => Math.abs(delta) <= 20), JSON.stringify(filmBaseComparison));
         await page.locator('#film-base-lock').check();
         await page.locator('#inspector-tonal summary').click();
         await page.locator('#tonal-bands button[data-band="2"]').click();
@@ -259,10 +278,25 @@ async function exportTiff(page, id, stem, positions = []) {
         await page.mouse.down();
         await page.mouse.move(graph.x + graph.width * 0.76, graph.y + graph.height * handle.y, { steps: 5 });
         await page.mouse.up();
-        assert.equal(await page.locator('#tonal-controls input[type=number]').first().inputValue(), '76');
-        const red = page.locator('#tonal-controls input[type=number]').nth(4);
+        const outputs = page.locator('#tonal-controls .slider-value');
+        await page.locator('#tonal-controls input.custom-range').first().scrollIntoViewIfNeeded();
+        assert.equal(await outputs.first().innerText(), '76');
+        const red = outputs.nth(4);
         await red.fill('75');
-        await red.blur();
+        await red.press('Enter');
+        assert.equal(await red.innerText(), '+75');
+        const sliderLayout = await page.locator('#tonal-controls').evaluate(group => {
+            const row = group.firstElementChild;
+            const slider = row.querySelector('input').getBoundingClientRect();
+            const label = row.querySelector('label').getBoundingClientRect();
+            const output = row.querySelector('.slider-value').getBoundingClientRect();
+            const next = row.nextElementSibling.getBoundingClientRect();
+            return slider.width >= group.clientWidth - 2 && slider.top >= label.bottom
+                && output.left > label.right && next.top - row.getBoundingClientRect().bottom >= 12;
+        });
+        assert.ok(sliderLayout, 'tonal controls should use full-width Aesthetics slider rows');
+        await page.evaluate(() => applyTheme('light'));
+        await page.locator('#inspector-tonal').screenshot({ path: path.join(run, 'tonal-controls.png') });
         await page.locator('#tonal-mask').check();
         const maskPixel = await page.evaluate(() => {
             renderWebGL();
@@ -274,9 +308,9 @@ async function exportTiff(page, id, stem, positions = []) {
             && Math.abs(maskPixel[1] - maskPixel[2]) <= 1, JSON.stringify(maskPixel));
         await page.locator('#tonal-mask').uncheck();
         await page.evaluate(() => restoreEditHistory('undo'));
-        assert.equal(await red.inputValue(), '0');
+        assert.equal(await red.innerText(), '0');
         await page.evaluate(() => restoreEditHistory('redo'));
-        assert.equal(await red.inputValue(), '75');
+        assert.equal(await red.innerText(), '+75');
         const positions = [[0.2, 0.2], [0.5, 0.5], [0.8, 0.8], [0.8, 0.2], [0.2, 0.8]];
         const previewSamples = await page.evaluate(positions => {
             renderWebGL();
@@ -303,7 +337,7 @@ async function exportTiff(page, id, stem, positions = []) {
         }, { source, target });
         assert.equal(syncResult.updated, 1);
         await select(page, target.id);
-        assert.equal(await red.inputValue(), '75');
+        assert.equal(await red.innerText(), '+75');
 
         const rawReport = [];
         for (const raw of raws) {
@@ -367,7 +401,7 @@ async function exportTiff(page, id, stem, positions = []) {
         }));
         assert.ok(reopened.locked && reopened.red === 75 && reopened.angle === 1, JSON.stringify(reopened));
         assert.deepEqual(session.errors, []);
-        const report = { passed: true, syntheticPreviewMillis, syntheticExport, sampleDifference, maskPixel, nativePeakWorkingSetMiB, reopened, raw: rawReport };
+        const report = { passed: true, syntheticPreviewMillis, syntheticExport, sampleDifference, filmBaseComparison, maskPixel, nativePeakWorkingSetMiB, reopened, raw: rawReport };
         fs.writeFileSync(path.join(run, 'report.json'), JSON.stringify(report, null, 2));
         console.log(JSON.stringify({ run, ...report }, null, 2));
     } catch (error) {

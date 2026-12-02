@@ -2679,6 +2679,8 @@ let filmBaseSampleSerial = 0;
 const tonalHistogramPixels = new Uint8Array(64 * 64 * 4);
 const tonalEditor = NexFilmTonalBalance.mount({
     translate: i18nText,
+    bindValue: (slider, output, format) => setupEditableRangeValue(slider, output, { format, recordUndo: true }),
+    updateTrack: updateSliderTrack,
     begin: pushUndoState,
     changed() {
         if (!activeId) return;
@@ -5371,10 +5373,15 @@ function applyDevelopUniforms({
     gl.bindVertexArray(vao);
     const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 0 : 1;
     baseUniform1i(negativeViewUniform, negativeView ? 1 : 0);
-    const manualDensity = manualFilmBase?.domain === currentFilmBaseDomain()
-        && manualFilmBase.rgb.every(value => value >= 1e-4 && value < 0.98)
-        ? manualFilmBase.rgb.map(value => -Math.log10(value)) : null;
-    const previewBase = manualDensity || currentBaseDensity;
+    let filmBaseShift = [0, 0, 0];
+    if (mode === 0 && proxyHasAnalyzedBase && manualFilmBase?.domain === currentFilmBaseDomain()
+        && manualFilmBase.rgb.every(value => value >= 1e-4 && value < 0.98)) {
+        const relative = manualFilmBase.rgb.map((value, i) => -Math.log10(value) - currentBaseDensity[i]);
+        const legacy = currentPipelineContract === 'legacy_v1' || currentProxyDomain === 'legacy_linear_srgb';
+        const density = legacy ? NexFilmDensity.applyStatusMToPrintingDensity(relative) : relative;
+        const { dMin, dMax } = effectiveDensityEndpoints();
+        filmBaseShift = NexFilmDensity.filmBaseColorShift(density, dMin, dMax);
+    }
     // dmin/dmax are tracked globally
     const expVal = parseFloat(sliders.exposure.el.value);
     const exprVal = parseFloat(sliders.expr.el.value);
@@ -5384,17 +5391,17 @@ function applyDevelopUniforms({
 
         baseUniform3f(
             u_base_density_loc,
-            proxyHasAnalyzedBase ? previewBase[0] : 0.0,
-            proxyHasAnalyzedBase ? previewBase[1] : 0.0,
-            proxyHasAnalyzedBase ? previewBase[2] : 0.0,
+            proxyHasAnalyzedBase ? currentBaseDensity[0] : 0.0,
+            proxyHasAnalyzedBase ? currentBaseDensity[1] : 0.0,
+            proxyHasAnalyzedBase ? currentBaseDensity[2] : 0.0,
         );
     baseUniform3f(
         u_dmin_loc,
-        currentDMin[0], currentDMin[1], currentDMin[2]
+        ...currentDMin.map((value, i) => value + filmBaseShift[i])
     );
     baseUniform3f(
         u_dmax_loc,
-        currentDMax[0], currentDMax[1], currentDMax[2]
+        ...currentDMax.map((value, i) => value + filmBaseShift[i])
     );
     baseUniform1f(u_dmin_trim_loc, currentDMinOffset);
     baseUniform1f(u_dmax_trim_loc, currentDMaxOffset);

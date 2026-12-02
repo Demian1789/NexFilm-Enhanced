@@ -15225,12 +15225,6 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             params.film_mode.clone(),
         )
     };
-    let pipeline = pipeline.with_manual_base(
-        params
-            .manual_film_base
-            .as_ref()
-            .and_then(|sample| sample.density(film_base_input_domain(pipeline_state))),
-    );
     let smart_auto_to_srgb = smart_auto_compatibility
         .then(|| linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb));
     let camera_native_matrix = (pipeline_state.contract != ProcessingContract::LegacyV1
@@ -15273,8 +15267,25 @@ fn render_shader_equivalent_core_with_camera_rolloff(
     } else {
         (base_dmin, base_dmax)
     };
-    let (d_min, d_max) =
+    let (mut d_min, mut d_max) =
         trim_density_endpoints(d_min, d_max, density_min_offset, density_max_offset);
+    if params.film_mode == FilmMode::Color {
+        if let Some(rgb) = params
+            .manual_film_base
+            .as_ref()
+            .and_then(|sample| sample.validated_rgb(film_base_input_domain(pipeline_state)))
+        {
+            let shift = crate::film_base_sample::color_shift(
+                pipeline.compute_true_density(&rgb),
+                d_min,
+                d_max,
+            );
+            for channel in 0..3 {
+                d_min[channel] += shift[channel];
+                d_max[channel] += shift[channel];
+            }
+        }
+    }
     // The Tone Curve sits between the Printer Lights and the Aesthetics stage,
     // so it reads the display-referred print and hands the graded value on.
     let has_tonal_balance = params.film_mode == FilmMode::Color && params.tonal_balance.is_active();

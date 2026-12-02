@@ -11,10 +11,27 @@ pub struct FilmBaseSample {
 }
 
 impl FilmBaseSample {
-    pub(crate) fn density(&self, domain: &str) -> Option<[f32; 3]> {
-        (self.domain == domain && self.rgb.iter().all(|v| valid(*v)))
-            .then(|| self.rgb.map(|value| -value.log10()))
+    pub(crate) fn validated_rgb(&self, domain: &str) -> Option<[f32; 3]> {
+        (self.domain == domain && self.rgb.iter().all(|v| valid(*v))).then_some(self.rgb)
     }
+}
+
+/// Compare the sample with Auto Invert's black point in the same density
+/// coordinates. Apply only a modest chromatic shift to the display window.
+pub(crate) fn color_shift(sample_density: [f32; 3], low: [f32; 3], high: [f32; 3]) -> [f32; 3] {
+    let spans: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
+    if !spans.iter().all(|span| span.is_finite() && *span > 1e-4) {
+        return [0.0; 3];
+    }
+    let relative = std::array::from_fn(|i| (sample_density[i] - low[i]) / spans[i]);
+    let average = crate::core_math::density_luma(relative);
+    let chroma = relative.map(|value| value - average);
+    let peak = chroma
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
+    let strength = 0.04 / peak.max(0.04);
+    std::array::from_fn(|i| chroma[i] * strength * spans[i])
 }
 
 fn valid(value: f32) -> bool {
@@ -89,6 +106,19 @@ mod tests {
             sample(80, 60, [0.6, 0.9, 0.2, 0.6], |_, _| Some(rgb)).unwrap(),
             rgb
         );
+    }
+
+    #[test]
+    fn sampled_base_keeps_auto_exposure_even_with_no_trusted_automatic_base() {
+        let sample = [0.392_f32, 0.302, 0.218].map(|value| -value.log10());
+        let low = [0.523, 0.682, 0.779];
+        let high = [1.336, 1.495, 1.592];
+        let shift = color_shift(sample, low, high);
+        let normalized = std::array::from_fn(|i| shift[i] / (high[i] - low[i]));
+        assert!(crate::core_math::density_luma(normalized).abs() < 1e-6);
+        assert!(normalized[1] < 0.0 && normalized[0] > 0.0 && normalized[2] > 0.0);
+        assert!(normalized.iter().all(|v| v.abs() <= 0.040001));
+        assert_eq!(color_shift(sample, low, low), [0.0; 3]);
     }
 
     #[test]

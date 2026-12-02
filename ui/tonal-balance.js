@@ -37,7 +37,7 @@
         return [(raw[0] + shadow) / total, (raw[1] + 0.01 - shadow - highlight) / total, (raw[2] + highlight) / total];
     }
 
-    function mount({ translate, begin, changed, refresh }) {
+    function mount({ translate, bindValue, updateTrack, begin, changed, refresh }) {
         const get = id => document.getElementById(id);
         const panel = get('inspector-tonal');
         const canvas = get('tonal-range');
@@ -51,37 +51,39 @@
         let selected = 0;
         let drag = null;
         let histogram = null;
+        const template = get('tonal-slider-template');
         const rows = keys.map((key, index) => {
-            const row = document.createElement('label');
-            const text = document.createElement('span');
-            text.dataset.i18n = key;
-            text.textContent = translate(key);
-            const slider = document.createElement('input');
-            slider.type = 'range';
-            const number = document.createElement('input');
-            number.type = 'number';
-            for (const input of [slider, number]) {
-                input.dataset.i18nAriaLabel = key;
-                input.setAttribute('aria-label', translate(key));
-                input.step = index === 3 ? '0.05' : '1';
-                let editing = false;
-                input.addEventListener('input', () => {
-                    if (!Number.isFinite(input.valueAsNumber)) return;
-                    if (!editing) begin();
-                    editing = true;
-                    const slot = index < 4 ? value.bands[selected].range : value.bands[selected].rgb;
-                    slot[index < 4 ? index : index - 4] = clamp(input.valueAsNumber, +input.min, +input.max);
-                    commit(input);
-                });
-                input.addEventListener('change', () => { editing = false; updateControls(); });
-                input.addEventListener('blur', () => { editing = false; updateControls(); });
-            }
-            row.append(text, slider, number);
+            const row = template.content.firstElementChild.cloneNode(true);
+            const label = row.querySelector('label');
+            const output = row.querySelector('span');
+            const slider = row.querySelector('input');
+            const format = amount => index === 3 ? Number(amount).toFixed(2)
+                : (index >= 4 && Number(amount) > 0 ? '+' : '') + Number(amount);
+            slider.id = 'tonal-control-' + index;
+            slider.step = index === 3 ? '0.05' : '1';
+            label.htmlFor = slider.id;
+            label.dataset.i18n = key;
+            label.textContent = translate(key);
+            output.dataset.i18nAriaLabel = key;
+            output.setAttribute('aria-label', translate(key));
+            bindValue(slider, output, format);
+            slider.addEventListener('pointerdown', event => {
+                if (event.button === 0 && event.detail <= 1) begin();
+            });
+            slider.addEventListener('keydown', event => {
+                if (!event.repeat && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+                    'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) begin();
+            });
+            slider.addEventListener('input', () => {
+                const slot = index < 4 ? value.bands[selected].range : value.bands[selected].rgb;
+                slot[index < 4 ? index : index - 4] = slider.valueAsNumber;
+                commit();
+            });
             controls.append(row);
-            return [slider, number];
+            return { slider, output, format };
         });
 
-        function updateControls(source) {
+        function updateControls() {
             buttons.forEach((button, index) => {
                 button.classList.toggle('is-active', index === selected);
                 button.setAttribute('aria-pressed', String(index === selected));
@@ -89,11 +91,15 @@
             luminance.checked = value.preserve_luminance;
             const band = value.bands[selected];
             const limits = [...bounds(selected), ...Array(3).fill([-100, 100])];
+            const { range, rgb } = defaults().bands[selected];
+            const initial = [...range, ...rgb];
             [...band.range, ...band.rgb].forEach((amount, index) => {
-                for (const input of rows[index]) {
-                    [input.min, input.max] = limits[index];
-                    if (input !== source) input.value = amount;
-                }
+                const { slider, output, format } = rows[index];
+                [slider.min, slider.max] = limits[index];
+                slider.dataset.resetValue = initial[index];
+                slider.value = amount;
+                output.textContent = format(amount);
+                updateTrack(slider);
             });
         }
 
@@ -148,8 +154,8 @@
             }
         }
 
-        function commit(source) {
-            updateControls(source);
+        function commit() {
+            updateControls();
             draw();
             changed();
         }
