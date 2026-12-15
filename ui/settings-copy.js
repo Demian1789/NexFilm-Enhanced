@@ -4,6 +4,8 @@
     root.NexFilmSettingsCopy = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
     const SETTING_FIELDS = {
+        frame: { params: ['frame'] },
+        masks: { params: ['masks'] },
         filmMode: { params: ['film_mode'] },
         filmBase: { extra: ['base_density', 'base_color', 'base_source', 'invert_active'] },
         densityLimits: { params: ['d_min', 'd_max', 'd_min_offset', 'd_max_offset'] },
@@ -17,9 +19,15 @@
         contrast: { params: ['contrast'] },
         highlights: { params: ['highlights'] },
         shadows: { params: ['shadows'] },
+        whites: { params: ['whites'] },
+        blacks: { params: ['blacks'] },
         saturation: { params: ['saturation'] },
         lensCorrection: { params: ['lens_correction'] },
         tonalBalance: { params: ['tonal_balance'] },
+        globalBalance: { params: ['global_rgb', 'temperature', 'tint'] },
+        colorHsl: { params: ['color_hsl'] },
+        pointColors: { params: ['point_colors'] },
+        manualFilmBase: { params: ['manual_film_base'] },
         curve: { params: ['curve_rgb', 'curve_red', 'curve_green', 'curve_blue'] },
         sharpen: {
             params: [

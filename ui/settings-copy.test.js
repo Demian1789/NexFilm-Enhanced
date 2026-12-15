@@ -257,5 +257,22 @@ const mergedFilmBase = mergeCopyPayload(currentParams, currentGeom, filmBasePayl
 assert.deepEqual(mergedFilmBase.extra.base_density, [0.85, 1.15, 1.45]);
 assert.equal(mergedFilmBase.extra.invert_active, true);
 
+const frame = { kind: 'film135', start: 7, roll_number: true };
+const masks = [{ id: 'roof', components: [{ op: 'add', kind: 'luma', low: 0.4, high: 0.8 }] }];
+const decorated = { ...sourceParams, frame, masks };
+const frameOnly = mergeCopyPayload({ ...currentParams, masks: [] }, currentGeom,
+    createCopyPayload(decorated, sourceGeom, ['frame']));
+assert.deepEqual(frameOnly.params.frame, frame);
+assert.deepEqual(frameOnly.params.masks, []);
+const masksOnly = mergeCopyPayload({ ...currentParams, frame: { kind: 'off' } }, currentGeom,
+    createCopyPayload(decorated, sourceGeom, ['masks']));
+assert.deepEqual(masksOnly.params.frame, { kind: 'off' });
+assert.deepEqual(masksOnly.params.masks, masks);
+masksOnly.params.masks[0].components[0].low = 0.5;
+assert.equal(masks[0].components[0].low, 0.4);
+
 assert.throws(() => createCopyPayload(sourceParams, sourceGeom, []), /At least one/);
 console.log('Settings copy module tests passed.');
+
+const endpoints = createCopyPayload({ ...sourceParams, whites: -0.5, blacks: 0.25 }, sourceGeom, ['whites', 'blacks']);
+assert.deepEqual(endpoints.params, { whites: -0.5, blacks: 0.25 });

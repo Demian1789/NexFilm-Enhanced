@@ -1045,6 +1045,7 @@ pub(crate) fn normalize_frame_path(path: &str) -> String {
 pub enum ContentRangeScope {
     FilmArea,
     FullFrame,
+    InversionRegion,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1234,6 +1235,10 @@ pub struct ToneParams {
     pub highlights: f32,
     pub shadows: f32,
     #[serde(default)]
+    pub whites: f32,
+    #[serde(default)]
+    pub blacks: f32,
+    #[serde(default)]
     pub contrast: f32,
     #[serde(default)]
     pub saturation: f32,
@@ -1249,6 +1254,8 @@ impl Default for ToneParams {
         Self {
             highlights: 0.0,
             shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
             contrast: 0.0,
             saturation: 0.0,
             temperature: 0.0,
@@ -1415,9 +1422,21 @@ pub struct TuningParams {
     #[serde(default)]
     pub tonal_balance: crate::tonal_balance::TonalBalance,
     #[serde(default)]
+    pub global_rgb: [f32; 3],
+    #[serde(default)]
+    pub color_hsl: [[f32; 3]; 8],
+    #[serde(default)]
+    pub point_colors: Vec<crate::color_mixer::PointColor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<crate::local_masks::LocalMask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dust: Vec<crate::dust::DustStroke>,
+    #[serde(default)]
     pub manual_film_base: Option<crate::film_base_sample::FilmBaseSample>,
     #[serde(default)]
     pub lens_correction: crate::lens_correction::LensCorrection,
+    #[serde(default)]
+    pub frame: crate::frame::FrameSettings,
     #[serde(flatten)]
     pub detail: DetailParams,
     #[serde(flatten)]
@@ -1437,8 +1456,14 @@ impl Default for TuningParams {
             tone: ToneParams::default(),
             curve: CurveParams::default(),
             tonal_balance: crate::tonal_balance::TonalBalance::default(),
+            global_rgb: [0.0; 3],
+            color_hsl: [[0.0; 3]; 8],
+            point_colors: Vec::new(),
+            masks: Vec::new(),
+            dust: Vec::new(),
             manual_film_base: None,
             lens_correction: crate::lens_correction::LensCorrection::default(),
+            frame: crate::frame::FrameSettings::default(),
             detail: DetailParams::default(),
             sprocket: SprocketParams::default(),
             lut: LutParams::default(),
@@ -1760,6 +1785,7 @@ pub struct FilmstripItem {
     pub embedded_thumbnail_base64: String,
     pub rendered_thumbnail_base64: Option<String>,
     pub thumbnail_kind: String,
+    pub developed: bool,
     pub base_analyzed: bool,
     pub state_available: bool,
     pub file_missing: bool,

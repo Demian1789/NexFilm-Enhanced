@@ -398,6 +398,51 @@
         return Math.abs(degrees) < 1e-9 ? 0 : degrees;
     }
 
+    function createWorkbenchPreviewQueue({ priority, prepare, publish, onError }) {
+        let workspace = null;
+        let pending = new Set();
+        let attempted = new Set();
+        let worker = null;
+
+        async function drain() {
+            while (pending.size > 0) {
+                const currentWorkspace = workspace;
+                const id = priority().find(candidate => pending.has(candidate))
+                    ?? pending.values().next().value;
+                pending.delete(id);
+                attempted.add(id);
+                const isCurrent = () => currentWorkspace === workspace && attempted.has(id);
+                try {
+                    const preview = await prepare(id, isCurrent);
+                    if (isCurrent() && preview) {
+                        publish(id, preview);
+                    }
+                } catch (error) {
+                    if (currentWorkspace === workspace) onError(id, error);
+                }
+            }
+        }
+
+        return {
+            update(scope, ids) {
+                if (workspace?.scope !== scope) {
+                    workspace = { scope };
+                    attempted = new Set();
+                }
+                const next = new Set(ids);
+                for (const id of attempted) {
+                    if (!next.has(id)) attempted.delete(id);
+                    else next.delete(id);
+                }
+                pending = next;
+                if (pending.size > 0 && !worker) {
+                    worker = Promise.resolve().then(drain).finally(() => { worker = null; });
+                }
+                return worker;
+            },
+        };
+    }
+
     return {
         normalizeWheelDelta,
         horizontalWheelDelta,
@@ -413,6 +458,7 @@
         constrainCropResize,
         thumbnailPixelsAreUsable,
         updateMatchingThumbnails,
+        createWorkbenchPreviewQueue,
         getQuarterTurnAction,
         roundRotationDegrees,
         snapRotationDegrees,

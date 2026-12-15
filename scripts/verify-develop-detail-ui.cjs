@@ -248,7 +248,14 @@ setTimeout(() => {
                     + getComputedStyle(heading).backgroundColor;
             });
         results.collapseStored = localStorage.getItem('nexfilm-collapsed-modules');
-        results.navButtons = document.querySelectorAll('.module-nav-btn').length;
+        const nav = [...document.querySelectorAll('.module-nav-btn')];
+        const tabs = [...document.querySelectorAll('#inspector-pages [data-inspector-tab]')];
+        results.navPages = nav.map(button => button.dataset.inspectorNav);
+        results.navMatchesTabs = nav.every((button, index) =>
+            button.getAttribute('aria-label') === tabs[index]?.textContent.trim());
+        nav.find(button => button.dataset.inspectorNav === 'tone').click();
+        results.navShowsTone = !document.getElementById('inspector-curve').hidden
+            && document.getElementById('inspector-printer').hidden;
         results.curveChannels = document.querySelectorAll('#tone-curve-channels .tone-curve-channel').length;
         results.detailSliders = ['sharpening-amount', 'sharpening-radius', 'sharpening-detail',
             'sharpening-masking', 'texture', 'clarity', 'dehaze']
@@ -337,6 +344,7 @@ setTimeout(async () => {
             return nonZero;
         })();
 
+        showInspectorPage('tone');
         const rect = toneCurveCanvas.getBoundingClientRect();
         const fire = (type, x, y) => toneCurveCanvas.dispatchEvent(new PointerEvent(type, {
             bubbles: true, cancelable: true, pointerId: 21, pointerType: 'mouse',
@@ -1354,7 +1362,9 @@ assert.deepEqual(
     ['density', 'printer', 'curve', 'aesthetics', 'detail', 'sprocket', 'input', 'print'],
     'the collapsible sections do not match the panel order'
 );
-assert.equal(results.navButtons, 10, 'the module navigation does not carry every section');
+assert.deepEqual(results.navPages, ['develop', 'tone', 'color', 'tools', 'frame', 'masks']);
+assert.equal(results.navMatchesTabs, true, 'the module navigation must use the visible tab labels');
+assert.equal(results.navShowsTone, true, 'the vertical navigation must open the corresponding inspector page');
 assert.equal(results.curveChannels, 4, 'the curve editor is missing a channel tab');
 assert.equal(results.detailSliders, 7, 'the Detail panel is missing controls');
 assert.deepEqual(

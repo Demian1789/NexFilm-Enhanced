@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
 
+mod nikon;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LensCorrection {
@@ -45,6 +47,8 @@ pub(crate) struct LensMetadata {
     focal: Option<f32>,
     aperture: Option<f32>,
     distance: Option<f32>,
+    #[serde(skip)]
+    nikon_vignette: Option<nikon::Vignette>,
     iso: Option<u32>,
     exposure: Option<f32>,
 }
@@ -58,6 +62,10 @@ pub struct LensStatus {
     pub lens: Option<String>,
     pub available: [bool; 3],
     pub vignetting_needs_distance: bool,
+    pub vignetting_min_distance: Option<f32>,
+    pub vignetting_source: Option<&'static str>,
+    pub distance_used: Option<f32>,
+    pub distance_source: &'static str,
     pub cameras: Vec<String>,
     pub lenses: Vec<String>,
 }
@@ -68,6 +76,7 @@ pub(crate) struct ResolvedLens {
     focal: f32,
     aperture: Option<f32>,
     distance: Option<f32>,
+    embedded_vignette: Option<nikon::Vignette>,
 }
 
 fn positive(value: Option<f32>) -> Option<f32> {
@@ -79,6 +88,13 @@ fn metadata(path: &str) -> LensMetadata {
         let source = rawler::rawsource::RawSource::new(Path::new(path)).ok()?;
         let decoder = rawler::get_decoder(&source).ok()?;
         let meta = decoder.raw_metadata(&source, &Default::default()).ok()?;
+        let (nikon_distance, nikon_vignette) = if key(&meta.make).starts_with("nikon") {
+            nikon::read(&source)
+        } else {
+            (None, None)
+        };
+        let distance =
+            positive(meta.exif.subject_distance.map(|value| value.as_f32())).or(nikon_distance);
         Some(LensMetadata {
             make: meta.make,
             camera: meta.model,
@@ -89,7 +105,8 @@ fn metadata(path: &str) -> LensMetadata {
                 .unwrap_or_default(),
             focal: positive(meta.exif.focal_length.map(|value| value.as_f32())),
             aperture: positive(meta.exif.fnumber.map(|value| value.as_f32())),
-            distance: positive(meta.exif.subject_distance.map(|value| value.as_f32())),
+            distance,
+            nikon_vignette,
             iso: meta
                 .exif
                 .iso_speed
@@ -124,6 +141,18 @@ fn metadata(path: &str) -> LensMetadata {
     }
     #[cfg(target_os = "macos")]
     result
+}
+
+pub(crate) fn roll_settings_match(source: &str, target: &str, settings: &LensCorrection) -> bool {
+    if settings.camera.trim().is_empty() && settings.lens.trim().is_empty() {
+        return true;
+    }
+    let source = metadata(source);
+    let target = metadata(target);
+    let different = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && key(a) != key(b);
+    !different(&source.make, &target.make)
+        && !different(&source.camera, &target.camera)
+        && !different(&source.lens, &target.lens)
 }
 
 pub(crate) fn capture_signature(path: &str) -> Option<String> {
@@ -318,7 +347,20 @@ pub(crate) fn resolve(
             .filter(|value| *value > 0.0)
     });
     let aperture = positive(settings.aperture).or(meta.aperture);
-    let distance = positive(settings.distance).or(meta.distance);
+    let manual_distance = positive(settings.distance);
+    let distance = manual_distance.or(meta.distance);
+    let distance_source = if manual_distance.is_some() {
+        "manual"
+    } else if distance.is_some() {
+        "raw"
+    } else {
+        "missing"
+    };
+    let embedded_vignette = if settings.xml.is_none() {
+        meta.nikon_vignette
+    } else {
+        None
+    };
     let mut status = LensStatus {
         source,
         status: if !supported {
@@ -347,6 +389,10 @@ pub(crate) fn resolve(
         metadata: meta,
         available: [false; 3],
         vignetting_needs_distance: false,
+        vignetting_min_distance: None,
+        vignetting_source: None,
+        distance_used: distance,
+        distance_source,
         cameras: Vec::new(),
         lenses: Vec::new(),
     };
@@ -358,28 +404,54 @@ pub(crate) fn resolve(
         status.lenses.sort_unstable();
         status.lenses.dedup();
     }
-    let resolved = if let (true, Some(camera), Some(lens), Some(focal)) =
-        (supported, camera, lens, focal)
-    {
-        let matched = ResolvedLens {
-            camera,
-            lens,
-            focal,
-            aperture,
-            distance,
+    let resolved =
+        if let (true, Some(camera), Some(lens), Some(focal)) = (supported, camera, lens, focal) {
+            let matched = ResolvedLens {
+                camera,
+                lens,
+                focal,
+                aperture,
+                distance,
+                embedded_vignette,
+            };
+            let (_, mut available) = matched.modifier(600, 400, &LensCorrection::default());
+            if matched.embedded_vignette.is_some() {
+                available[2] = true;
+                status.vignetting_source = Some("nikon_raw");
+            } else if available[2] {
+                status.vignetting_source = Some("lensfun");
+            } else if settings.vignetting {
+                status.vignetting_needs_distance =
+                    distance.is_none() && !matched.lens.calib_vignetting.is_empty();
+                status.vignetting_min_distance = matched.vignetting_too_close();
+            }
+            status.available = available;
+            Some(matched)
+        } else {
+            None
         };
-        let (_, available) = matched.modifier(600, 400, &LensCorrection::default());
-        status.available = available;
-        status.vignetting_needs_distance =
-            settings.vignetting && distance.is_none() && !matched.lens.calib_vignetting.is_empty();
-        Some(matched)
-    } else {
-        None
-    };
     Ok((status, resolved))
 }
 
 impl ResolvedLens {
+    fn vignetting_too_close(&self) -> Option<f32> {
+        let distance = self.distance?;
+        let nearest = self
+            .lens
+            .calib_vignetting
+            .iter()
+            .map(|sample| (sample.focal - self.focal).abs())
+            .min_by(f32::total_cmp)?;
+        let minimum = self
+            .lens
+            .calib_vignetting
+            .iter()
+            .filter(|sample| ((sample.focal - self.focal).abs() - nearest).abs() < 1.0e-4)
+            .map(|sample| sample.distance)
+            .min_by(f32::total_cmp)?;
+        (distance < minimum).then_some(minimum)
+    }
+
     fn modifier(
         &self,
         width: u32,
@@ -398,6 +470,8 @@ impl ResolvedLens {
         let distortion = settings.distortion && modifier.enable_distortion_correction(&self.lens);
         let tca = settings.tca && modifier.enable_tca_correction(&self.lens);
         let vignetting = settings.vignetting
+            && self.embedded_vignette.is_none()
+            && self.vignetting_too_close().is_none()
             && self
                 .aperture
                 .zip(self.distance)
@@ -418,7 +492,27 @@ impl ResolvedLens {
         }
         let (modifier, [distortion, tca, vignetting]) = self.modifier(width, height, settings);
         let row_width = width as usize;
-        if vignetting {
+        if let Some(calibration) = self.embedded_vignette.filter(|_| settings.vignetting) {
+            let half_width = (width - 1) as f32 * 0.5;
+            let half_height = (height - 1) as f32 * 0.5;
+            let inverse_radius_squared =
+                1.0 / (half_width * half_width + half_height * half_height);
+            image
+                .as_mut()
+                .par_chunks_exact_mut(row_width * 3)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let dy2 = (y as f32 - half_height).powi(2);
+                    for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                        let radius_squared =
+                            ((x as f32 - half_width).powi(2) + dy2) * inverse_radius_squared;
+                        let gain = calibration.gain(radius_squared);
+                        for channel in pixel {
+                            *channel *= gain;
+                        }
+                    }
+                });
+        } else if vignetting {
             image
                 .as_mut()
                 .par_chunks_exact_mut(row_width * 3)
@@ -591,10 +685,31 @@ mod tests {
                 focal: 105.0,
                 aperture: Some(10.0),
                 distance: None,
+                embedded_vignette: None,
             };
             assert_eq!(
                 resolved.modifier(600, 400, &LensCorrection::default()).1,
                 [true, true, false]
+            );
+            let macro_capture = ResolvedLens {
+                distance: Some(0.288),
+                ..resolved
+            };
+            assert_eq!(macro_capture.vignetting_too_close(), Some(10.0));
+            assert_eq!(
+                macro_capture
+                    .modifier(600, 400, &LensCorrection::default())
+                    .1,
+                [true, true, false]
+            );
+            let distant_capture = ResolvedLens {
+                distance: Some(10.0),
+                ..macro_capture
+            };
+            assert!(
+                distant_capture
+                    .modifier(600, 400, &LensCorrection::default())
+                    .1[2]
             );
         }
     }
@@ -619,6 +734,7 @@ mod tests {
             focal: 50.0,
             aperture: Some(8.0),
             distance: Some(0.5),
+            embedded_vignette: None,
         };
         let mut image = ImageBuffer::from_pixel(81, 55, Rgb([0.25; 3]));
         let settings = LensCorrection {
@@ -634,6 +750,17 @@ mod tests {
             .iter()
             .all(|value| (value - 0.25).abs() < 1e-6));
         assert!(image.get_pixel(3, 4)[0] > 0.25);
+
+        let mut camera = Modifier::new(&lens.lens, 50.0, 1.0, 81, 55, true);
+        assert!(camera.enable_vignetting_correction(&lens.lens, 8.0, 0.5));
+        let mut captured = ImageBuffer::from_pixel(81, 55, Rgb([0.25; 3]));
+        camera.apply_color_modification_f32(captured.as_mut(), 0.0, 0.0, 81, 55, 3);
+        assert!(captured.get_pixel(3, 4)[0] < 0.25);
+        lens.apply(&mut captured, &settings);
+        assert!(captured
+            .as_raw()
+            .iter()
+            .all(|value| (*value - 0.25).abs() < 1e-5));
     }
 
     #[test]

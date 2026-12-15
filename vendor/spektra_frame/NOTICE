@@ -1,0 +1,12 @@
+Spektra Studio 1.0.5-win.1 Windows film edge and date imprint.
+Upstream: https://github.com/Shayt0ny/Spektra-Studio/releases/tag/v1.0.4
+Source archive SHA-256: b1ae1acc325e0e5f8e99d843a71ac63336fb451ecce075aa09fccdbe10c875d9
+Original native implementation: SpektraLab / JamesQiu2005, based on
+spektrafilm by Andrea Volpato. Windows maintenance: Shayt0ny.
+GPL-3.0-or-later; see the project GPLv3 LICENSE. The original pinned fonts
+and stb_truetype retain their bundled license files.
+
+NexFilm uses the original overscan sizing, camera gate, imprint groups,
+perforation geometry and portable rasterizer. Spectral exposure, film/paper
+materials and GPU pipeline are decoupled. The renderer uses a fixed
+display-space base and text color and returns an RGBA decoration.

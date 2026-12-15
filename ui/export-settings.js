@@ -50,14 +50,15 @@
                 return 'Long edge must be between 256 and 32768 pixels.';
             }
         }
-        if ((settings.format === undefined || settings.format === 'jpeg')
-            && settings.quality !== undefined) {
+        const usesQuality = [undefined, 'jpeg', 'heic_hdr'].includes(settings.format);
+        if (usesQuality && settings.quality !== undefined) {
             const quality = Number(settings.quality);
             if (settings.quality === null
                 || !Number.isInteger(quality)
                 || quality < 40
                 || quality > 100) {
-                return 'JPEG quality must be between 40 and 100.';
+                const format = settings.format === 'heic_hdr' ? 'HEIC' : 'JPEG';
+                return format + ' quality must be between 40 and 100.';
             }
         }
         return null;
@@ -73,7 +74,7 @@
             exportIds: Array.from(exportIds || []),
             outputDir,
             format: settings.format,
-            colorSpace: settings.colorSpace,
+            colorSpace: settings.format === 'heic_hdr' ? 'rec2020' : settings.colorSpace,
             resizeMode: settings.resizeMode,
             longEdge: Number(settings.longEdge),
             allowUpscale: Boolean(settings.allowUpscale),

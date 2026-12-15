@@ -8532,6 +8532,12 @@ fn state_from_resolution_with_frame_base(
         );
     }
     state.processing_report = report;
+    if state.content_range.as_ref().is_some_and(|range| {
+        range.source_scope == ContentRangeScope::InversionRegion
+            && state.render_mapping.mode == RenderMode::PreserveTone
+    }) {
+        return state;
+    }
     if let Some(mapping) =
         roll_density_mapping_with_frame_base(&state, frame_base, highlight_fraction)
     {
@@ -8873,6 +8879,7 @@ async fn import_images_with_guard(
                     "embedded_thumbnail_base64": item.embedded_thumbnail_base64.clone(),
                     "rendered_thumbnail_base64": item.rendered_thumbnail_base64.clone(),
                     "thumbnail_kind": item.thumbnail_kind(),
+                    "developed": frame_has_display_endpoints(&item.params),
                     "file_path": item_path.clone(),
                     "session_id": session_id,
                     "processed": *processed + 1,
@@ -9235,6 +9242,7 @@ fn filmstrip_item(item: &FilmItem) -> FilmstripItem {
         embedded_thumbnail_base64: item.embedded_thumbnail_base64.clone(),
         rendered_thumbnail_base64: item.rendered_thumbnail_base64.clone(),
         thumbnail_kind: item.thumbnail_kind().to_string(),
+        developed: frame_has_display_endpoints(&item.params),
         base_analyzed: pipeline_base_analysis_complete(
             item.effective_pipeline_state(),
             &item.base_color,
@@ -9293,6 +9301,32 @@ pub async fn get_filmstrip(state: State<'_, EngineState>) -> Result<Vec<Filmstri
 }
 
 #[tauri::command]
+pub async fn get_resume_image() -> Result<Option<ImageKey>, String> {
+    tokio::task::spawn_blocking(|| {
+        let connection = persistence::open_connection().map_err(|error| error.to_string())?;
+        let mut statement = connection
+            .prepare(
+                "SELECT i.roll_id, i.file_path
+                   FROM image_states AS i JOIN rolls AS r USING (roll_id)
+                  ORDER BY (i.rendered_thumb_base64 IS NOT NULL) DESC, i.updated_at DESC, i.rowid DESC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok(ImageKey { roll_id: row.get(0)?, file_path: row.get(1)? }))
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let image = row.map_err(|error| error.to_string())?;
+            if Path::new(&image.file_path).is_file() {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn get_roll_filmstrip(
     roll_id: String,
     state: State<'_, EngineState>,
@@ -9335,6 +9369,7 @@ pub async fn get_roll_filmstrip(
                 embedded_thumbnail_base64: FALLBACK_THUMB.to_string(),
                 rendered_thumbnail_base64: None,
                 thumbnail_kind: "embedded".to_string(),
+                developed: false,
                 base_analyzed: false,
                 state_available: false,
                 file_missing: std::fs::File::open(path).is_err(),
@@ -9680,35 +9715,36 @@ fn validate_export_color_space(color_space: &str) -> Result<&'static str, String
 }
 
 fn encode_export_buffer(
-    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    mut image: ImageBuffer<Rgb<u16>, Vec<u16>>,
     output_space: ColorSpaceId,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
     // The inversion/tone/LUT pipeline produces the legacy display-referred
-    // sRGB signal used by the preview. Decode that transfer curve before the
-    // final matrix conversion; applying an OETF directly to these values is
-    // the washed-out regression fixed by MATH_VERSION 3.
+    // sRGB signal used by the preview, which is ready for display sRGB export.
+    if output_space == ColorSpaceId::SRgb {
+        return Ok(image);
+    }
+
+    // Convert to linear light before changing primaries.
     let matrix = linear_conversion_matrix(ColorSpaceId::SRgb, output_space);
-    let mut encoded = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(image.width(), image.height());
-    encoded
+    image
         .as_mut()
         .par_chunks_exact_mut(3)
-        .zip(image.as_raw().par_chunks_exact(3))
-        .for_each(|(target, source_pixel)| {
+        .for_each(|pixel| {
             let linear = convert_encoded_to_linear_rgb_with_matrix(
                 [
-                    source_pixel[0] as f32 / 65535.0,
-                    source_pixel[1] as f32 / 65535.0,
-                    source_pixel[2] as f32 / 65535.0,
+                    pixel[0] as f32 / 65535.0,
+                    pixel[1] as f32 / 65535.0,
+                    pixel[2] as f32 / 65535.0,
                 ],
                 ColorSpaceId::SRgb,
                 matrix,
             );
             let encoded_rgb = crate::color_science::encode_linear_rgb(linear, output_space);
             for channel in 0..3 {
-                target[channel] = (encoded_rgb[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                pixel[channel] = (encoded_rgb[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
             }
         });
-    Ok(encoded)
+    Ok(image)
 }
 
 /// Same colour conversion as `encode_export_buffer`, but the result keeps linear
@@ -9716,30 +9752,28 @@ fn encode_export_buffer(
 /// so applying the display transfer function would throw away the headroom they
 /// exist to preserve.
 fn encode_export_buffer_linear(
-    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    mut image: ImageBuffer<Rgb<u16>, Vec<u16>>,
     output_space: ColorSpaceId,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
     let matrix = linear_conversion_matrix(ColorSpaceId::SRgb, output_space);
-    let mut linear_image = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(image.width(), image.height());
-    linear_image
+    image
         .as_mut()
         .par_chunks_exact_mut(3)
-        .zip(image.as_raw().par_chunks_exact(3))
-        .for_each(|(target, source_pixel)| {
+        .for_each(|pixel| {
             let linear = convert_encoded_to_linear_rgb_with_matrix(
                 [
-                    source_pixel[0] as f32 / 65535.0,
-                    source_pixel[1] as f32 / 65535.0,
-                    source_pixel[2] as f32 / 65535.0,
+                    pixel[0] as f32 / 65535.0,
+                    pixel[1] as f32 / 65535.0,
+                    pixel[2] as f32 / 65535.0,
                 ],
                 ColorSpaceId::SRgb,
                 matrix,
             );
             for channel in 0..3 {
-                target[channel] = (linear[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                pixel[channel] = (linear[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
             }
         });
-    Ok(linear_image)
+    Ok(image)
 }
 
 /// Convert a rendered frame into the samples the selected export format stores.
@@ -9748,15 +9782,14 @@ fn encode_export_output(
     export_format: ExportFormat,
     output_space: ColorSpaceId,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
-    if export_format.is_linear() {
+    if export_format == ExportFormat::HeicHdr {
+        // The HDR render is already in the extended-range sRGB transport.
+        Ok(image)
+    } else if export_format.is_linear() {
         encode_export_buffer_linear(image, output_space)
     } else {
         encode_export_buffer(image, output_space)
     }
-}
-
-fn export_software() -> String {
-    format!("NexFilm Engine {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Roll metadata for the DNG `ImageDescription`, written only when the user
@@ -9779,6 +9812,7 @@ fn export_description(metadata: Option<&ExportMetadata>) -> Option<String> {
 fn write_raw_dng_export(
     source_path: &str,
     output_path: &std::path::Path,
+    software: &str,
     metadata: Option<&ExportMetadata>,
 ) -> Result<(), String> {
     // A scanner `.fff` shares the LibRaw extension list but carries no mosaic.
@@ -9816,7 +9850,6 @@ fn write_raw_dng_export(
             }
         }
     }
-    let software = export_software();
     let timestamp = crate::dng_writer::exif_datetime(persistence::now_timestamp());
     let description = export_description(metadata);
     let request = crate::dng_writer::CfaDngRequest {
@@ -9827,7 +9860,7 @@ fn write_raw_dng_export(
         make: &source.make,
         model: &source.model,
         description: description.as_deref(),
-        software: &software,
+        software,
         timestamp: &timestamp,
     };
     let bytes = crate::dng_writer::cfa_dng_bytes(&request)?;
@@ -9838,9 +9871,9 @@ fn write_linear_dng_export(
     buffer: &ImageBuffer<Rgb<u16>, Vec<u16>>,
     output_path: &std::path::Path,
     output_space: ColorSpaceId,
+    software: &str,
     metadata: Option<&ExportMetadata>,
 ) -> Result<(), String> {
-    let software = export_software();
     let timestamp = crate::dng_writer::exif_datetime(persistence::now_timestamp());
     let description = export_description(metadata);
     let profile = crate::color_science::build_linear_icc_profile(output_space);
@@ -9856,7 +9889,7 @@ fn write_linear_dng_export(
         icc_profile: Some(&profile),
         camera_model: &camera_model,
         description: description.as_deref(),
-        software: &software,
+        software,
         timestamp: &timestamp,
         opcode_list2: None,
     };
@@ -9871,12 +9904,36 @@ fn write_export_output(
     export_format: ExportFormat,
     output_space: ColorSpaceId,
     quality: u32,
+    software: &str,
 ) -> Result<(), String> {
+    if export_format == ExportFormat::HeicHdr {
+        #[cfg(windows)]
+        {
+            let metadata = snapshot
+                .export_metadata
+                .as_ref()
+                .map(build_exif_tiff)
+                .transpose()?;
+            let (width, height) = buffer.dimensions();
+            let rgb_pq = encode_hdr_pq10(buffer);
+            let encoded = crate::hdr_heic::encode_hdr_heic(
+                &rgb_pq,
+                width,
+                height,
+                quality as u8,
+                metadata.as_deref(),
+            )?;
+            return write_bytes_atomically(&snapshot.output_path, &encoded);
+        }
+        #[cfg(not(windows))]
+        return Err("HDR HEIC export is unavailable on this platform".to_string());
+    }
     if export_format == ExportFormat::DngLinear {
         return write_linear_dng_export(
             &buffer,
             &snapshot.output_path,
             output_space,
+            software,
             snapshot.export_metadata.as_ref(),
         );
     }
@@ -10738,6 +10795,7 @@ pub struct ActiveImageState {
 
 #[derive(serde::Serialize)]
 pub struct PreparedProxyResult {
+    pub native_size_limited: bool,
     pub long_edge: u32,
     pub pipeline_state: PipelineState,
 }
@@ -10899,7 +10957,7 @@ pub async fn switch_active_image(
 
 // Capture Corrected already uses an open-gate/flat reference, and the linear
 // DNG route may apply embedded OpcodeList2 corrections during decode.
-fn external_lens_supported(path: &str, capture_corrected: bool) -> bool {
+pub(crate) fn external_lens_supported(path: &str, capture_corrected: bool) -> bool {
     is_raw_extension(path)
         && !capture_corrected
         && !(is_dng_extension(path)
@@ -10974,9 +11032,14 @@ pub async fn open_lens_xml_dialog() -> Option<String> {
 pub async fn prepare_proxy(
     id: String,
     target_long_edge: Option<u32>,
+    native_size: Option<bool>,
     state: State<'_, EngineState>,
 ) -> Result<PreparedProxyResult, String> {
-    let target_long_edge = preview_proxy_target_long_edge(target_long_edge);
+    let target_long_edge = if native_size == Some(true) {
+        target_long_edge.unwrap_or(PROXY_LONG_EDGE as u32).clamp(1, 32768)
+    } else {
+        preview_proxy_target_long_edge(target_long_edge)
+    };
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     let (
         file_path,
@@ -11022,6 +11085,17 @@ pub async fn prepare_proxy(
             item.params.lens_correction.clone(),
         )
     };
+    let native_edge = if native_size == Some(true) {
+        let path = file_path.clone();
+        tokio::task::spawn_blocking(move || source_image_dimensions(&path).map(|(w, h)| w.max(h)))
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
+    let native_size_limited = native_edge.is_some_and(|edge| edge > target_long_edge);
+    let target_long_edge = native_edge.filter(|edge| *edge > 0)
+        .map_or(target_long_edge, |edge| edge.min(target_long_edge));
     let mut persisted_state = initial_persisted_state.clone();
     let rolls = read_lock(&state.rolls).clone();
     let roll = rolls.iter().find(|roll| roll.roll_id == roll_id);
@@ -11126,6 +11200,7 @@ pub async fn prepare_proxy(
         };
         track_proxy_loaded(&state, &id);
         return Ok(PreparedProxyResult {
+            native_size_limited,
             long_edge: current_long_edge,
             pipeline_state,
         });
@@ -11560,6 +11635,7 @@ pub async fn prepare_proxy(
     };
     track_proxy_loaded(&state, &id);
     Ok(PreparedProxyResult {
+        native_size_limited,
         long_edge: retained_long_edge,
         pipeline_state,
     })
@@ -12255,6 +12331,31 @@ pub async fn sample_frame_film_base(
 }
 
 #[tauri::command]
+pub async fn validate_film_base_reuse(
+    id: String,
+    sample: crate::film_base_sample::FilmBaseSample,
+    state: State<'_, EngineState>,
+) -> Result<bool, String> {
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    tokio::task::spawn_blocking(move || {
+        let (path, domain) = {
+            let item = read_lock(&item_arc);
+            (
+                item.file_path.clone(),
+                film_base_input_domain(item.effective_pipeline_state()),
+            )
+        };
+        sample.validated_rgb(domain).is_some()
+            && (domain != "camera_native"
+                || sample.capture_key.as_ref().is_some_and(|key| {
+                    crate::lens_correction::capture_signature(&path).as_ref() == Some(key)
+                }))
+    })
+    .await
+    .map_err(|error| format!("Film-base validation failed: {error}"))
+}
+
+#[tauri::command]
 pub async fn apply_film_base(
     id: String,
     generation: u64,
@@ -12312,10 +12413,13 @@ pub async fn apply_film_base(
 #[tauri::command]
 pub async fn analyze_proxy_density_limits(
     id: String,
+    generation: u64,
     state: State<'_, EngineState>,
 ) -> Result<AutoColorLimits, String> {
+    let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     tokio::task::spawn_blocking(move || {
+        ensure_current_development_generation(&epoch, generation)?;
         let (
             legacy_proxy,
             prophoto_estimate,
@@ -12447,6 +12551,7 @@ pub async fn analyze_proxy_density_limits(
                 pipeline_state.render_mapping.channel_offsets = channel_offsets;
             }
             let mut item = write_lock(&item_arc);
+            ensure_current_development_generation(&epoch, generation)?;
             let mut persisted = item.pipeline_state.clone();
             persisted.processing_report = pipeline_state.processing_report.clone();
             persisted.content_range = pipeline_state.content_range.clone();
@@ -12456,6 +12561,7 @@ pub async fn analyze_proxy_density_limits(
             item.runtime_pipeline_state = Some(pipeline_state.clone());
             limits.pipeline_state = Some(pipeline_state);
         }
+        ensure_current_development_generation(&epoch, generation)?;
         Ok(limits)
     })
     .await
@@ -12677,7 +12783,11 @@ pub async fn auto_invert_roll(
                 item.base_color = base_color;
                 item.pipeline_state = pipeline.clone();
                 item.runtime_pipeline_state = Some(pipeline);
-                let thumbnail = generate_processed_thumbnail(&item)
+                let frame_index = normalized_roll_paths
+                    .iter()
+                    .position(|candidate| candidate == &item.file_path.replace('\\', "/").to_lowercase())
+                    .unwrap_or(0) as u32;
+                let thumbnail = generate_indexed_processed_thumbnail(&item, frame_index)
                     .ok_or_else(|| "THUMBNAIL_RENDER_FAILED".to_string())?;
                 persist_rendered_thumbnail(&item.roll_id, &item.file_path, &thumbnail)?;
                 item.rendered_thumbnail_base64 = Some(thumbnail);
@@ -13074,6 +13184,8 @@ pub async fn reset_image_development(
         item.runtime_pipeline_state = None;
         item.runtime_density_provenance = None;
         item.runtime_pipeline_key = None;
+        item.runtime_frame_base = None;
+        item.runtime_frame_highlight = None;
         item.rendered_thumbnail_base64 = None;
         item.pristine_proxy = None;
         Ok(item.pipeline_state.clone())
@@ -13152,6 +13264,89 @@ pub async fn restore_image_edit_state(
 }
 
 #[tauri::command]
+pub async fn prepare_workbench_thumbnail(
+    id: String,
+    state: State<'_, EngineState>,
+) -> Result<Option<(String, bool)>, String> {
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    let (roll_id, path) = {
+        let item = read_lock(&item_arc);
+        (item.roll_id.clone(), item.file_path.clone())
+    };
+    let frame_index = roll_frame_index(
+        read_lock(&state.rolls).iter().find(|roll| roll.roll_id == roll_id),
+        &path,
+    );
+    tokio::task::spawn_blocking(move || {
+        let (thumbnail, developed, params, geometry, base_color, pipeline) = {
+            let item = read_lock(&item_arc);
+            let developed = frame_has_display_endpoints(&item.params);
+            let thumbnail = if developed {
+                if item.rendered_thumbnail_base64.as_deref().is_some_and(has_workbench_thumbnail) {
+                    return Ok(None);
+                }
+                Some(generate_indexed_processed_thumbnail(&item, frame_index)
+                    .ok_or_else(|| "Thumbnail source is not ready".to_string())?)
+            } else {
+                if has_workbench_thumbnail(&item.embedded_thumbnail_base64) {
+                    return Ok(None);
+                }
+                None
+            };
+            (
+                thumbnail,
+                developed,
+                item.params.clone(),
+                item.geom.clone(),
+                item.base_color.clone(),
+                item.effective_pipeline_state().clone(),
+            )
+        };
+        let thumbnail = match thumbnail {
+            Some(thumbnail) => thumbnail,
+            None => decode_import_preview_result(&path, IMPORT_PREVIEW_LONG_EDGE)?,
+        };
+        let mut item = write_lock(&item_arc);
+        if item.file_path != path
+            || item.roll_id != roll_id
+            || item.params != params
+            || item.geom != geometry
+            || item.base_color != base_color
+            || *item.effective_pipeline_state() != pipeline
+        {
+            return Ok(None);
+        }
+        if developed {
+            if item.rendered_thumbnail_base64.as_deref().is_some_and(has_workbench_thumbnail) {
+                return Ok(None);
+            }
+            persist_rendered_thumbnail(&roll_id, &path, &thumbnail)?;
+            item.rendered_thumbnail_base64 = Some(thumbnail.clone());
+        } else {
+            if has_workbench_thumbnail(&item.embedded_thumbnail_base64) {
+                return Ok(None);
+            }
+            persist_single_image_update(
+                &roll_id,
+                &path,
+                "UPDATE image_states SET embedded_thumb_base64 = ?1,
+                    thumbnail_base64 = COALESCE(rendered_thumb_base64, ?1)
+                  WHERE roll_id = ?3 AND file_path = ?4",
+                &thumbnail,
+            )?;
+            item.embedded_thumbnail_base64 = thumbnail.clone();
+        }
+        Ok(Some((thumbnail, developed)))
+    })
+    .await
+    .map_err(|error| format!("Workbench thumbnail worker failed: {error}"))?
+}
+
+fn has_workbench_thumbnail(thumbnail: &str) -> bool {
+    !matches!(thumbnail, "" | "FILE_MISSING" | "CALCULATING" | FALLBACK_THUMB)
+}
+
+#[tauri::command]
 pub async fn sync_thumbnail_buffer(
     id: String,
     generation: u64,
@@ -13159,6 +13354,14 @@ pub async fn sync_thumbnail_buffer(
 ) -> Result<(), String> {
     let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    let (path, roll_id) = {
+        let item = read_lock(&item_arc);
+        (item.file_path.clone(), item.roll_id.clone())
+    };
+    let frame_index = roll_frame_index(
+        read_lock(&state.rolls).iter().find(|roll| roll.roll_id == roll_id),
+        &path,
+    );
     tokio::task::spawn_blocking(move || {
         ensure_current_development_generation(&epoch, generation)?;
         // A frame that was never inverted has no endpoints to render with: keep
@@ -13169,7 +13372,7 @@ pub async fn sync_thumbnail_buffer(
         }
         let new_thumbnail = {
             let item = read_lock(&item_arc);
-            generate_processed_thumbnail(&item)
+            generate_indexed_processed_thumbnail(&item, frame_index)
                 .ok_or_else(|| "Thumbnail source is not ready".to_string())?
         };
         if new_thumbnail.is_empty() {
@@ -14200,6 +14403,19 @@ pub async fn update_tuning_parameters(
     .map_err(|error| format!("Tuning persistence worker failed: {error}"))?
 }
 
+fn gaussian_weights(sigma: f32) -> Vec<f32> {
+    let radius = (2.0 * sigma).ceil() as usize;
+    let kernel_len = radius * 2 + 1;
+    let sigma_squared = sigma.powi(2);
+    let normalization = (2.0 * std::f32::consts::PI).sqrt() * sigma;
+    (0..kernel_len)
+        .map(|index| {
+            let distance = index as isize - radius as isize;
+            (-(distance as f32).powi(2) / (2.0 * sigma_squared)).exp() / normalization
+        })
+        .collect()
+}
+
 fn gaussian_blur_rgb16_parallel(
     source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
     sigma: f32,
@@ -14212,16 +14428,8 @@ fn gaussian_blur_rgb16_parallel(
         return ImageBuffer::new(width, height);
     }
 
-    let radius = (2.0 * sigma).ceil() as usize;
-    let kernel_len = radius * 2 + 1;
-    let sigma_squared = sigma.powi(2);
-    let normalization = (2.0 * std::f32::consts::PI).sqrt() * sigma;
-    let kernel = (0..kernel_len)
-        .map(|index| {
-            let distance = index as isize - radius as isize;
-            (-(distance as f32).powi(2) / (2.0 * sigma_squared)).exp() / normalization
-        })
-        .collect::<Vec<_>>();
+    let kernel = gaussian_weights(sigma);
+    let radius = kernel.len() / 2;
     let width = width as usize;
     let height = height as usize;
     let row_len = width * 3;
@@ -14297,6 +14505,68 @@ fn apply_usm(buffer: &mut ImageBuffer<Rgb<u16>, Vec<u16>>, sigma: f32, amount: f
                 pixel[channel] = (orig + (orig - blur) * amount).clamp(0.0, 65535.0) as u16;
             }
         });
+}
+
+#[cfg(windows)]
+const GPU_SHARPEN_MIN_PIXELS: u64 = 2_000_000;
+
+#[cfg(windows)]
+fn prewarm_export_gpu() {
+    extern "C" {
+        fn nexfilm_gpu_prepare();
+    }
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        // Initialization is shared with the synchronous first-use path.
+        let _ = std::thread::Builder::new()
+            .name("export-gpu-init".into())
+            .spawn(|| unsafe { nexfilm_gpu_prepare() });
+    });
+}
+
+#[cfg(windows)]
+fn try_gpu_sharpen(buffer: &mut ImageBuffer<Rgb<u16>, Vec<u16>>, sigma: f32, amount: f32) -> bool {
+    extern "C" {
+        fn nexfilm_gpu_sharpen(
+            rgb: *mut u16,
+            width: u32,
+            height: u32,
+            weights: *const f32,
+            radius: u32,
+            amount: f32,
+        ) -> i32;
+    }
+    let (width, height) = buffer.dimensions();
+    let weights = gaussian_weights(sigma);
+    let radius = (weights.len() / 2) as u32;
+    // The synchronous backend borrows both slices and commits its RGB result only on success.
+    unsafe {
+        nexfilm_gpu_sharpen(
+            buffer.as_mut().as_mut_ptr(),
+            width,
+            height,
+            weights.as_ptr(),
+            radius,
+            amount,
+        ) == 1
+    }
+}
+
+fn apply_export_sharpening(
+    buffer: &mut ImageBuffer<Rgb<u16>, Vec<u16>>,
+    preset: Option<(f32, f32)>,
+) -> bool {
+    let Some((sigma, amount)) = preset else {
+        return false;
+    };
+    #[cfg(windows)]
+    if u64::from(buffer.width()) * u64::from(buffer.height()) >= GPU_SHARPEN_MIN_PIXELS
+        && try_gpu_sharpen(buffer, sigma, amount)
+    {
+        return true;
+    }
+    apply_usm(buffer, sigma, amount);
+    false
 }
 
 /// Bilinear read of a display buffer with the same sampling convention as the
@@ -15134,7 +15404,262 @@ fn render_shader_equivalent_core(
         pipeline_state,
         lut,
         true,
+        None,
+        None,
+        None,
+        false,
     )
+}
+
+// Extended sRGB transport for the existing 16-bit spatial tools.
+// 0x8000 is diffuse white, leaving room for nearly twice the display code value.
+const HDR_TRANSPORT_WHITE: u16 = 32768;
+const HDR_DIFFUSE_WHITE_NITS: f32 = 203.0;
+const HDR_PEAK_NITS: f32 = 1000.0;
+
+fn hdr_grade_input(rgb: [f32; 3], display_referred: bool) -> ([f32; 3], f32) {
+    // The grading controls and LUTs expect a unit cube. Keep highlight
+    // luminance separately, but feed their hue and relative RGB into the grade.
+    let peak = rgb.into_iter().fold(1.0, f32::max);
+    if !peak.is_finite() {
+        return ([0.0; 3], 1.0);
+    }
+    let gain = if display_referred {
+        crate::color_science::decode_linear_rgb([peak; 3], ColorSpaceId::SRgb)[0]
+    } else {
+        peak
+    };
+    (rgb.map(|value| (value / peak).clamp(0.0, 1.0)), gain)
+}
+
+fn apply_hdr_headroom(graded: [f32; 3], gain: f32) -> [f32; 3] {
+    if gain <= 1.0 {
+        return graded;
+    }
+    let linear = crate::color_science::decode_linear_rgb(graded, ColorSpaceId::SRgb);
+    let peak = linear.into_iter().fold(0.0, f32::max);
+    if peak <= 0.0 {
+        return graded;
+    }
+    // A continuous shoulder above diffuse white keeps hue unchanged and
+    // approaches the 1000-nit mastering target without a hard white plateau.
+    let headroom = HDR_PEAK_NITS / HDR_DIFFUSE_WHITE_NITS - 1.0;
+    let scaled_peak = peak * gain;
+    let excess = (scaled_peak - 1.0).max(0.0);
+    let rolled_peak = if excess > 0.0 {
+        1.0 + headroom / (1.0 + headroom / excess)
+    } else {
+        scaled_peak
+    };
+    crate::color_science::encode_linear_rgb(
+        linear.map(|value| value * (rolled_peak / peak)),
+        ColorSpaceId::SRgb,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn encode_hdr_pq10(mut transport: ImageBuffer<Rgb<u16>, Vec<u16>>) -> Vec<u16> {
+    let to_bt2020 = linear_conversion_matrix(ColorSpaceId::SRgb, ColorSpaceId::Rec2020);
+    transport
+        .as_mut()
+        .par_chunks_exact_mut(3)
+        .for_each(|pixel| {
+            let srgb = [pixel[0], pixel[1], pixel[2]]
+                .map(|sample| f32::from(sample) / f32::from(HDR_TRANSPORT_WHITE));
+            let bt2020 =
+                convert_encoded_to_linear_rgb_with_matrix(srgb, ColorSpaceId::SRgb, to_bt2020);
+            for (sample, linear) in pixel.iter_mut().zip(bt2020) {
+                // SMPTE ST 2084, with luminance normalized to 10,000 cd/m².
+                let luminance = (linear * HDR_DIFFUSE_WHITE_NITS).clamp(0.0, HDR_PEAK_NITS);
+                let powered = (f64::from(luminance) / 10000.0).powf(2610.0 / 16384.0);
+                let pq = ((3424.0 / 4096.0 + 2413.0 / 128.0 * powered)
+                    / (1.0 + 2392.0 / 128.0 * powered))
+                    .powf(2523.0 / 32.0);
+                *sample = (pq * 1023.0).round() as u16;
+            }
+        });
+    transport.into_raw()
+}
+
+#[cfg(test)]
+mod hdr_photo_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_render_keeps_highlight_steps_that_sdr_clips() {
+        let mut params = TuningParams::default();
+        params.film_mode = FilmMode::BW;
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [0.5; 3];
+        params.density.gamma = 1.0;
+        let geom = GeometryState::default();
+        let base = BaseColor {
+            base_r: 65535,
+            base_g: 65535,
+            base_b: 65535,
+        };
+        let modern = PipelineState::smart_auto();
+        for pipeline in [PipelineState::default(), modern] {
+            let render = |hdr| {
+                render_shader_equivalent_core_with_camera_rolloff(
+                    2,
+                    1,
+                    |uv| Some([if uv[0] < 0.5 { 0.2 } else { 0.08 }; 3]),
+                    &params,
+                    &geom,
+                    &base,
+                    &pipeline,
+                    None,
+                    true,
+                    None,
+                    None,
+                    None,
+                    hdr,
+                )
+            };
+            let sdr = render(false);
+            assert_eq!(sdr[(0, 0)].0, [65535; 3]);
+            assert_eq!(sdr[(1, 0)].0, [65535; 3]);
+            let pq = encode_hdr_pq10(render(true));
+            assert!(594 < pq[0] && pq[0] < pq[3] && pq[3] <= 769, "{pq:?}");
+        }
+    }
+
+    #[test]
+    fn hdr_pq10_preserves_black_and_diffuse_white() {
+        let transport = ImageBuffer::from_fn(2, 1, |x, _| {
+            Rgb([if x == 0 { 0 } else { HDR_TRANSPORT_WHITE }; 3])
+        });
+        assert_eq!(encode_hdr_pq10(transport), vec![0, 0, 0, 594, 594, 594]);
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[test]
+    fn hdr_and_sdr_photo_writers_accept_the_same_framed_negative() {
+        // Smooth exposure ramp, fine detail and independent RGB density
+        // patches, rendered directly from a synthetic negative.
+        let negative = ImageBuffer::from_fn(383, 257, |x, y| {
+            let u = x as f32 / 382.0;
+            let v = y as f32 / 256.0;
+            let detail = (x as f32 * 0.27).sin() * (y as f32 * 0.19).cos() * 0.06;
+            let density = 0.12 + 1.65 * u + detail;
+            let chroma = 0.24 * (1.0 - u);
+            Rgb([
+                10.0f32.powf(-(density + chroma * v)),
+                10.0f32.powf(-(density + chroma * (1.0 - v))),
+                10.0f32.powf(-(density + chroma * (3.0 * v).sin())),
+            ])
+        });
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let temp = tempfile::tempdir_in(&target).unwrap();
+        let samples = target.join("astra");
+        let output = if std::env::var_os("NEXFILM_KEEP_HDR_TEST_EXPORTS").is_some() {
+            std::fs::create_dir_all(&samples).unwrap();
+            &samples
+        } else {
+            temp.path()
+        };
+        let state = PipelineState::smart_auto();
+        let mut params = TuningParams::default();
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [0.90; 3];
+        params.density.gamma = 1.0;
+        params.frame = crate::frame::FrameSettings {
+            kind: crate::frame::FrameKind::Solid,
+            widths: [4.0; 4],
+            ..Default::default()
+        };
+        let mut snapshot = ExportItemSnapshot {
+            frame_index: 0,
+            id: "hdr-fixture".to_string(),
+            file_path: "synthetic-negative.tiff".to_string(),
+            roll_id: "HDR-Fixture".to_string(),
+            params,
+            geom: GeometryState::default(),
+            base_color: BaseColor {
+                base_r: 65535,
+                base_g: 65535,
+                base_b: 65535,
+            },
+            pipeline_state: state,
+            resolver_input: PipelineResolverInput {
+                persisted_contract: ProcessingContract::SmartAutoProPhotoV11,
+                roll_profile_id: None,
+                profile: None,
+                image_kind: PipelineImageKind::Unsupported,
+                density_anchors: DensityAnchors::default(),
+                raw_decode_version: RAW_DECODE_VERSION,
+                working_basis: Default::default(),
+                runtime_failure: None,
+            },
+            capture_profile: None,
+            scanner_profile: None,
+            output_path: std::path::PathBuf::new(),
+            export_metadata: Some(ExportMetadata {
+                roll_id: "HDR-Fixture".to_string(),
+                film_stock: "Synthetic film density ramp".to_string(),
+                camera: "NexFilm Fixture Camera".to_string(),
+                date: "2026-12-07".to_string(),
+                software: Some("NexFilm Engine Enhanced 1.3.6".to_string()),
+            }),
+        };
+
+        for format in [
+            ExportFormat::HeicHdr,
+            ExportFormat::Jpeg,
+            ExportFormat::Tiff16,
+        ] {
+            let hdr = format == ExportFormat::HeicHdr;
+            let rendered = render_f32_oriented(
+                &negative,
+                None,
+                &snapshot.params,
+                &snapshot.geom,
+                &snapshot.base_color,
+                &snapshot.pipeline_state,
+                None,
+                true,
+                None,
+                None,
+                hdr,
+            );
+            let diffuse_white = if hdr { HDR_TRANSPORT_WHITE } else { u16::MAX };
+            let framed = compose_frame_with_white(
+                rendered,
+                &snapshot.params.frame,
+                1.0,
+                snapshot.frame_index,
+                &snapshot.file_path,
+                diffuse_white,
+            )
+            .unwrap();
+            assert_eq!(framed[(0, 0)], Rgb([diffuse_white; 3]));
+            if hdr {
+                assert!(framed.as_raw().iter().any(|&sample| sample > diffuse_white));
+            }
+
+            snapshot.output_path = output.join(format!("framed-negative.{}", format.extension()));
+            let output_space = if hdr {
+                ColorSpaceId::Rec2020
+            } else {
+                ColorSpaceId::SRgb
+            };
+            let output = encode_export_output(framed, format, output_space).unwrap();
+            write_export_output(output, &snapshot, format, output_space, 92, "NexFilm Tests")
+                .unwrap();
+            let bytes = std::fs::read(&snapshot.output_path).unwrap();
+            if hdr {
+                assert_eq!(&bytes[4..8], b"ftyp");
+                assert!(bytes.windows(4).any(|bytes| bytes == b"Exif"));
+                let expected_software = b"NexFilm Engine Enhanced 1.3.6";
+                assert!(bytes
+                    .windows(expected_software.len())
+                    .any(|bytes| bytes == expected_software));
+            } else {
+                assert!(image::open(&snapshot.output_path).is_ok());
+            }
+        }
+    }
 }
 
 fn render_shader_equivalent_core_with_camera_rolloff(
@@ -15147,6 +15672,10 @@ fn render_shader_equivalent_core_with_camera_rolloff(
     pipeline_state: &PipelineState,
     lut: Option<&ParsedLut>,
     apply_camera_rolloff: bool,
+    canonical_size: Option<(u32, u32)>,
+    mask_overlay: Option<(&str, bool)>,
+    output_limit: Option<u32>,
+    hdr: bool,
 ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
     let crop = &geom.crop_rect;
     let output_width = (source_width as f32 * crop.width.clamp(0.0, 1.0))
@@ -15155,6 +15684,15 @@ fn render_shader_equivalent_core_with_camera_rolloff(
     let output_height = (source_height as f32 * crop.height.clamp(0.0, 1.0))
         .round()
         .max(1.0) as u32;
+    let (output_width, output_height) = if let Some(limit) = output_limit {
+        let scale = (limit as f32 / output_width.max(output_height) as f32).min(1.0);
+        (
+            (output_width as f32 * scale).round().max(1.0) as u32,
+            (output_height as f32 * scale).round().max(1.0) as u32,
+        )
+    } else {
+        (output_width, output_height)
+    };
     let points =
         geom.calibration_points
             .unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
@@ -15289,6 +15827,15 @@ fn render_shader_equivalent_core_with_camera_rolloff(
     // The Tone Curve sits between the Printer Lights and the Aesthetics stage,
     // so it reads the display-referred print and hands the graded value on.
     let has_tonal_balance = params.film_mode == FilmMode::Color && params.tonal_balance.is_active();
+    let hsl_active = params.color_hsl.iter().flatten().any(|&value| value != 0.0);
+    let color_mixer_active = params.film_mode == FilmMode::Color
+        && (hsl_active
+            || params.global_rgb != [0.0; 3]
+            || params
+                .point_colors
+                .iter()
+                .any(|point| point.shift != [0.0; 3]));
+
     let tone_curves = ToneCurveSet::new(
         &params.curve.curve_rgb,
         &params.curve.curve_red,
@@ -15310,18 +15857,30 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             .clamp(0.1, 8.0),
     };
     let detail_is_neutral = detail_settings.is_neutral();
+    let masks = crate::local_masks::PreparedMasks::new(
+        &params.masks,
+        canonical_size.unwrap_or((source_width, source_height)),
+        mask_overlay.map(|(id, _)| id),
+    );
+    let canonical_mapping = canonical_size.filter(|_| !masks.is_empty() || !params.dust.is_empty()).map(|(width, height)| {
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|uv| {
+            map_oriented_uv_to_source(uv, width, height, geom)
+        })
+    });
+    let repair_dust = !params.dust.is_empty();
+    let mask_channels = 1 + usize::from(mask_overlay.is_some()) + masks.detail_layers().count() + usize::from(repair_dust);
     // The Film Area selection changes analysis only: pixels inside and outside
     // it render identically. Whitening the rebate is the sprocket tool's job.
     // The Detail stage keeps its hands off the sprocket white-out, which is an
     // overlay rather than image content. One byte per pixel is enough for a
     // guard that is only ever 0 or 1 in practice.
-    let mut sprocket_masks = vec![0u8; (output_width * output_height) as usize];
+    let mut mask_weights = vec![0u8; output_width as usize * output_height as usize * mask_channels];
 
     let mut output = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(output_width, output_height);
     output
         .as_mut()
         .par_chunks_exact_mut(3)
-        .zip(sprocket_masks.par_chunks_exact_mut(1))
+        .zip(mask_weights.par_chunks_exact_mut(mask_channels))
         .enumerate()
         .for_each(|(index, (out_pixel, mask_slot))| {
             let x = (index % output_width as usize) as u32;
@@ -15363,8 +15922,13 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 1.0
             };
             let normalize = |value: f32, low: f32, high: f32| {
-                if modern_pipeline {
-                    normalize_density_channel_unclamped_high(value, low, high)
+                if hdr || modern_pipeline {
+                    let normalized = normalize_density_channel_unclamped_high(value, low, high);
+                    if legacy_compatibility {
+                        normalized.powf(1.0 / working_gamma.max(1e-6))
+                    } else {
+                        normalized
+                    }
                 } else {
                     normalize_density_channel(value, low, high, 0.0, 0.0, working_gamma)
                 }
@@ -15378,7 +15942,11 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 let exposure_gain = 2.0f32.powf(master_exposure);
                 let work = normalized_working.map(|value| value.max(0.0) * exposure_gain);
                 let work = apply_linear_highlight_adjustment_rgb(work, params.tone.highlights);
-                let work = finite_soft_clip_highlights_rgb(work, 0.88);
+                let work = if hdr {
+                    work
+                } else {
+                    finite_soft_clip_highlights_rgb(work, 0.88)
+                };
                 positive_to_display
                     .map(|matrix| apply_linear_matrix(work, matrix))
                     .unwrap_or(work)
@@ -15392,6 +15960,11 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     positive_linear.map(|value| value * 2.0f32.powf(master_exposure))
                 }
             };
+            let (positive_linear, hdr_gain) = if hdr {
+                hdr_grade_input(positive_linear, legacy_compatibility)
+            } else {
+                (positive_linear, 1.0)
+            };
             let normalized = if legacy_compatibility {
                 positive_linear
             } else {
@@ -15403,7 +15976,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     let camera_native_display = params.film_mode == FilmMode::Color
                         && camera_native_matrix.is_some()
                         && apply_camera_rolloff;
-                    let display_linear = if camera_native_display {
+                    let display_linear = if camera_native_display && !hdr {
                         rolloff_camera_display_rgb(positive_linear)
                     } else {
                         positive_linear.map(|value| value.clamp(0.0, 1.0))
@@ -15445,6 +16018,35 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 tint,
                 luma_coefficients,
             );
+            let baseline = crate::core_math::adjust_tone_endpoints(
+                baseline, params.tone.whites, params.tone.blacks,
+            );
+            let baseline = if color_mixer_active {
+                crate::color_mixer::apply(
+                    baseline,
+                    params.global_rgb,
+                    &params.color_hsl,
+                    &params.point_colors,
+                    hsl_active,
+                )
+            } else {
+                baseline
+            };
+            let (baseline, overlay_weight) = if masks.is_empty() {
+                (baseline, 0.0)
+            } else {
+                let source_uv = canonical_mapping.map_or(warped_uv, |[origin, right, bottom]| {
+                    std::array::from_fn(|axis| origin[axis]
+                        + (right[axis] - origin[axis]) * warped_uv[0]
+                        + (bottom[axis] - origin[axis]) * warped_uv[1])
+                });
+                if source_uv.iter().all(|value| (0.0..=1.0).contains(value)) {
+                    let detail_offset = 1 + usize::from(mask_overlay.is_some());
+                    masks.apply(baseline, source_uv, params.film_mode == FilmMode::Color, &mut mask_slot[detail_offset..])
+                } else {
+                    (baseline, 0.0)
+                }
+            };
             let mut rendered = if let Some(lut) = lut {
                 let mapped = lut.sample(baseline);
                 [
@@ -15464,6 +16066,9 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 rendered = [luma; 3];
             }
 
+            if hdr {
+                rendered = apply_hdr_headroom(rendered, hdr_gain);
+            }
             if let Some(target) = sprocket_target {
                 let raw_luma = raw
                     .iter()
@@ -15485,16 +16090,115 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 }
             }
 
+            let transport_white = if hdr {
+                f32::from(HDR_TRANSPORT_WHITE)
+            } else {
+                65535.0
+            };
             for channel in 0..3 {
-                // Match the WebGL framebuffer's rounding: a matrix result a
-                // few float ulps below one must still encode as pure white.
-                out_pixel[channel] = (rendered[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                // For HDR the same integer buffer keeps diffuse white below its ceiling.
+                out_pixel[channel] = (rendered[channel].max(0.0) * transport_white)
+                    .min(65535.0)
+                    .round() as u16;
+            }
+            if mask_overlay.is_some() {
+                mask_slot[1] = (overlay_weight * 255.0).round() as u8;
+            }
+            if repair_dust {
+                mask_slot[mask_channels - 1] = u8::from(mask_slot[0] == 0);
             }
         });
+    if mask_channels == 1 {
+        if !detail_is_neutral {
+            apply_detail_stage(&mut output, &mask_weights, &detail_settings);
+        }
+        return output;
+    }
+
+    let sprocket_masks: Vec<u8> = mask_weights.chunks_exact(mask_channels).map(|weights| weights[0]).collect();
+    let detail_offset = 1 + usize::from(mask_overlay.is_some());
+    for (index, settings) in masks.detail_layers() {
+        let mut adjusted = output.clone();
+        let local_detail = settings.settings(detail_settings.scale);
+        apply_detail_stage(&mut adjusted, &sprocket_masks, &local_detail);
+        apply_local_noise_and_fringe(&mut adjusted, settings, detail_settings.scale);
+        output.as_mut().par_chunks_exact_mut(3)
+            .zip(adjusted.as_raw().par_chunks_exact(3))
+            .zip(mask_weights.par_chunks_exact(mask_channels))
+            .for_each(|((rgb, replacement), weights)| {
+                let strength = weights[detail_offset + index] as f32 / 255.0
+                    * (1.0 - weights[0] as f32 / 255.0);
+                if strength > 0.0 {
+                    for (channel, target) in rgb.iter_mut().zip(replacement) {
+                        let old = *channel as f32;
+                        *channel = (old + (*target as f32 - old) * strength).round() as u16;
+                    }
+                }
+            });
+    }
     if !detail_is_neutral {
         apply_detail_stage(&mut output, &sprocket_masks, &detail_settings);
     }
+    if !params.dust.is_empty() {
+        let mapping = canonical_mapping.unwrap_or([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        crate::dust::repair(
+            &mut output,
+            &params.dust,
+            canonical_size.unwrap_or((source_width, source_height)),
+            |point| crate::dust::project(point, mapping, geom),
+            |x, y| mask_weights[(y as usize * output_width as usize + x as usize + 1) * mask_channels - 1] != 0,
+        );
+    }
+    if let Some((_, monochrome)) = mask_overlay {
+        output.as_mut().par_chunks_exact_mut(3)
+            .zip(mask_weights.par_chunks_exact(mask_channels))
+            .for_each(|(rgb, weights)| {
+                let coverage = weights[1] as f32 / 255.0;
+                if monochrome {
+                    rgb.fill((coverage * 65535.0).round() as u16);
+                } else if coverage > 0.0 {
+                    for (channel, marker) in rgb.iter_mut().zip([65535.0, 7864.0, 7864.0]) {
+                        let value = *channel as f32;
+                        *channel = (value + (marker - value) * coverage * 0.5).round() as u16;
+                    }
+                }
+            });
+    }
     output
+}
+
+fn apply_local_noise_and_fringe(
+    image: &mut ImageBuffer<Rgb<u16>, Vec<u16>>,
+    settings: &crate::local_masks::LocalDetail,
+    scale: f32,
+) {
+    let noise = settings.noise.clamp(0.0, 100.0) / 100.0;
+    let defringe = settings.defringe.clamp(0.0, 100.0) / 100.0;
+    if noise <= 0.0 && defringe <= 0.0 {
+        return;
+    }
+    let blurred = gaussian_blur_rgb16_parallel(image, (scale * 1.3).max(0.65));
+    image.as_mut().par_chunks_exact_mut(3)
+        .zip(blurred.as_raw().par_chunks_exact(3))
+        .for_each(|(pixel, average)| {
+            let mut rgb = [pixel[0], pixel[1], pixel[2]].map(|value| value as f32 / 65535.0);
+            let neighbor = [average[0], average[1], average[2]].map(|value| value as f32 / 65535.0);
+            let luma = density_luma(rgb);
+            let average_luma = density_luma(neighbor);
+            let contrast = (luma - average_luma).abs();
+            let smooth = noise * (1.0 - (contrast / 0.09).clamp(0.0, 1.0));
+            let green_delta = |p: [f32; 3]| p[1] - (p[0] + p[2]) * 0.5;
+            let purple_green = (green_delta(rgb) - green_delta(neighbor)).abs();
+            let fringe = defringe * (contrast / 0.08).clamp(0.0, 1.0)
+                * ((purple_green - 0.015) / 0.18).clamp(0.0, 1.0);
+            for (value, nearby) in rgb.iter_mut().zip(neighbor) {
+                *value += (nearby - *value) * smooth;
+                *value += (nearby + (luma - average_luma) * (1.0 - smooth) - *value) * fringe;
+            }
+            for (output, value) in pixel.iter_mut().zip(rgb) {
+                *output = (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            }
+        });
 }
 
 fn render_shader_equivalent(
@@ -15504,8 +16208,20 @@ fn render_shader_equivalent(
     base_color: &BaseColor,
     lut: Option<&ParsedLut>,
 ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
-    let state = PipelineState::default();
-    render_shader_equivalent_core(
+    render_legacy_oriented(source, params, geom, base_color, lut, None, None, false)
+}
+
+fn render_legacy_oriented(
+    source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    params: &TuningParams,
+    geom: &GeometryState,
+    base_color: &BaseColor,
+    lut: Option<&ParsedLut>,
+    canonical_size: Option<(u32, u32)>,
+    mask_overlay: Option<(&str, bool)>,
+    hdr: bool,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    render_shader_equivalent_core_with_camera_rolloff(
         source.width(),
         source.height(),
         |uv| {
@@ -15520,8 +16236,13 @@ fn render_shader_equivalent(
         params,
         geom,
         base_color,
-        &state,
+        &PipelineState::default(),
         lut,
+        true,
+        canonical_size,
+        mask_overlay,
+        None,
+        hdr,
     )
 }
 
@@ -15585,6 +16306,34 @@ fn render_f32_shader_equivalent_with_camera_rolloff(
     lut: Option<&ParsedLut>,
     apply_camera_rolloff: bool,
 ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    render_f32_oriented(
+        source,
+        quality,
+        params,
+        geom,
+        base_color,
+        pipeline_state,
+        lut,
+        apply_camera_rolloff,
+        None,
+        None,
+        false,
+    )
+}
+
+fn render_f32_oriented(
+    source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    params: &TuningParams,
+    geom: &GeometryState,
+    base_color: &BaseColor,
+    pipeline_state: &PipelineState,
+    lut: Option<&ParsedLut>,
+    apply_camera_rolloff: bool,
+    mask_overlay: Option<(&str, bool)>,
+    output_limit: Option<u32>,
+    hdr: bool,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
     // The core renderer crops and samples, but it does not place the frame: the
     // WebGL preview applies the quarter turns, flips and angle through its
     // geometry matrix, and this renderer has to do the same or a flipped frame
@@ -15606,11 +16355,116 @@ fn render_f32_shader_equivalent_with_camera_rolloff(
         pipeline_state,
         lut,
         apply_camera_rolloff,
+        Some((source_width, source_height)),
+        mask_overlay,
+        output_limit,
+        hdr,
     )
+}
+
+
+fn roll_frame_index(roll: Option<&Roll>, path: &str) -> u32 {
+    let path = normalize_path(path);
+    roll.and_then(|roll| roll.image_paths.iter().position(|candidate| normalize_path(candidate) == path))
+        .unwrap_or(0) as u32
+}
+
+fn source_image_dimensions(path: &str) -> Option<(u32, u32)> {
+    if is_fff_extension(path) && is_scanner_fff_tiff(path) {
+        read_classic_tiff_directory(path, 0)
+            .ok()
+            .map(|directory| (directory.width, directory.height))
+    } else if is_raw_extension(path) {
+        crate::raw_backend::raw_dimensions(path).ok()
+    } else {
+        image::image_dimensions(path).ok()
+    }
+}
+
+fn native_crop_dimensions(
+    path: &str,
+    fallback: (u32, u32),
+    geom: &GeometryState,
+) -> (u32, u32) {
+    let dimensions = source_image_dimensions(path);
+    // The proxy may have applied source orientation during decoding.
+    let (mut width, mut height) = dimensions.unwrap_or(fallback);
+    if (width > height) != (fallback.0 > fallback.1) {
+        (width, height) = (height, width);
+    }
+    let (width, height) = oriented_image_dimensions(width, height, geom);
+    (
+        (width as f32 * geom.crop_rect.width.clamp(0.0, 1.0)).round().max(1.0) as u32,
+        (height as f32 * geom.crop_rect.height.clamp(0.0, 1.0)).round().max(1.0) as u32,
+    )
+}
+
+#[tauri::command]
+pub async fn render_frame_preview(
+    id: String,
+    frame: crate::frame::FrameSettings,
+    geom: GeometryState,
+    width: u32,
+    height: u32,
+    state: State<'_, EngineState>,
+) -> Result<Option<crate::frame::FramePreview>, String> {
+    if frame.kind == crate::frame::FrameKind::Off {
+        return Ok(None);
+    }
+    let (path, roll_id) = {
+        let item = state.items.get(&id).ok_or("Image ID not found")?;
+        let item = read_lock(&item);
+        (item.file_path.clone(), item.roll_id.clone())
+    };
+    let index = roll_frame_index(
+        read_lock(&state.rolls).iter().find(|roll| roll.roll_id == roll_id),
+        &path,
+    );
+    tokio::task::spawn_blocking(move || {
+        let (width, height) = native_crop_dimensions(&path, (width, height), &geom);
+        crate::frame::FrameRender::with_source(&frame, width, height, 1.0, index, std::path::Path::new(&path), true)?
+            .map(|render| render.preview())
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn compose_frame(
+    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    frame: &crate::frame::FrameSettings,
+    pixel_scale: f32,
+    roll_index: u32,
+    source: &str,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    compose_frame_with_white(image, frame, pixel_scale, roll_index, source, u16::MAX)
+}
+
+fn compose_frame_with_white(
+    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    frame: &crate::frame::FrameSettings,
+    pixel_scale: f32,
+    roll_index: u32,
+    source: &str,
+    diffuse_white: u16,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    match crate::frame::FrameRender::with_source(
+        frame,
+        image.width(),
+        image.height(),
+        pixel_scale,
+        roll_index,
+        std::path::Path::new(source),
+        false,
+    )? {
+        Some(render) => Ok(render.compose_with_white(image, diffuse_white)),
+        None => Ok(image),
+    }
 }
 
 #[derive(Clone)]
 struct ExportItemSnapshot {
+    frame_index: u32,
     id: String,
     file_path: String,
     roll_id: String,
@@ -15631,6 +16485,7 @@ struct ExportMetadata {
     film_stock: String,
     camera: String,
     date: String,
+    software: Option<String>,
 }
 
 impl From<&Roll> for ExportMetadata {
@@ -15640,6 +16495,7 @@ impl From<&Roll> for ExportMetadata {
             film_stock: roll.film_stock.clone(),
             camera: roll.camera.clone(),
             date: roll.date.clone(),
+            software: None,
         }
     }
 }
@@ -15647,6 +16503,7 @@ impl From<&Roll> for ExportMetadata {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
     Jpeg,
+    HeicHdr,
     Png,
     Tiff8,
     Tiff16,
@@ -15659,8 +16516,8 @@ enum ExportFormat {
 }
 
 fn export_profile_for_output(format: ExportFormat, output_space: ColorSpaceId) -> Option<Vec<u8>> {
-    if matches!(format, ExportFormat::DngLinear | ExportFormat::DngRaw) {
-        // DNG files declare their colour space in the file itself.
+    if matches!(format, ExportFormat::DngLinear | ExportFormat::DngRaw | ExportFormat::HeicHdr) {
+        // These formats declare their colour space in the file itself.
         return None;
     }
     if format == ExportFormat::TiffLinear {
@@ -15680,6 +16537,7 @@ impl ExportFormat {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "jpeg" | "jpeg100" => Ok(Self::Jpeg),
+            "heic_hdr" => Ok(Self::HeicHdr),
             "png" => Ok(Self::Png),
             "tiff8" => Ok(Self::Tiff8),
             "tiff16" | "tiff16_uncompressed" => Ok(Self::Tiff16),
@@ -15703,6 +16561,7 @@ impl ExportFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::Jpeg => "jpg",
+            Self::HeicHdr => "heic",
             Self::Png => "png",
             Self::Tiff8 | Self::Tiff16 => "tiff",
             Self::TiffLinear => "tiff",
@@ -15733,6 +16592,7 @@ impl ExportConflictPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct BatchExportResult {
     exported: usize,
+    gpu_sharpened: usize,
     skipped: usize,
     failed: usize,
     output_dir: String,
@@ -16139,7 +16999,7 @@ fn build_metadata_ifd(
     }
     entries.push(ExportTiffEntry::Ascii {
         tag: 0x0131,
-        bytes: exif_ascii("NexFilm"),
+        bytes: exif_ascii(metadata.software.as_deref().unwrap_or("NexFilm")),
     });
     let date_time = exif_datetime(&metadata.date);
     if let Some(value) = date_time.as_deref() {
@@ -16526,6 +17386,7 @@ fn insert_tiff_icc(encoded: &mut Vec<u8>, profile: &[u8]) -> Result<(), String> 
         film_stock: String::new(),
         camera: String::new(),
         date: String::new(),
+        software: None,
     };
     let directory = build_metadata_ifd(
         order,
@@ -16551,7 +17412,7 @@ fn attach_export_profile(
         ExportFormat::Tiff8 | ExportFormat::Tiff16 | ExportFormat::TiffLinear => {
             insert_tiff_icc(encoded, profile)
         }
-        ExportFormat::DngLinear | ExportFormat::DngRaw => Ok(()),
+        ExportFormat::DngLinear | ExportFormat::DngRaw | ExportFormat::HeicHdr => Ok(()),
     }
 }
 
@@ -16566,7 +17427,7 @@ fn attach_export_metadata(
         ExportFormat::Tiff8 | ExportFormat::Tiff16 | ExportFormat::TiffLinear => {
             insert_tiff_exif(encoded, metadata)
         }
-        ExportFormat::DngLinear | ExportFormat::DngRaw => Ok(()),
+        ExportFormat::DngLinear | ExportFormat::DngRaw | ExportFormat::HeicHdr => Ok(()),
     }
 }
 
@@ -16606,8 +17467,8 @@ fn write_export_image_with_profile(
         ExportFormat::Png | ExportFormat::Tiff16 | ExportFormat::TiffLinear => {
             image::DynamicImage::ImageRgb16(buffer)
         }
-        ExportFormat::DngLinear | ExportFormat::DngRaw => {
-            return Err("DNG output is written by the DNG writer".to_string())
+        ExportFormat::DngLinear | ExportFormat::DngRaw | ExportFormat::HeicHdr => {
+            return Err("This format requires its dedicated export writer".to_string())
         }
     };
     let output_format = match format {
@@ -16616,7 +17477,9 @@ fn write_export_image_with_profile(
         ExportFormat::Tiff8 | ExportFormat::Tiff16 | ExportFormat::TiffLinear => {
             ImageOutputFormat::Tiff
         }
-        ExportFormat::DngLinear | ExportFormat::DngRaw => unreachable!("DNG returns above"),
+        ExportFormat::DngLinear | ExportFormat::DngRaw | ExportFormat::HeicHdr => {
+            unreachable!("Dedicated writer formats return above")
+        }
     };
     let mut cursor = Cursor::new(Vec::new());
     dynamic
@@ -16893,6 +17756,7 @@ fn load_export_snapshot_from_connection(
             })?;
     clear_retired_legacy_domain(&mut pipeline_state);
     Ok(ExportItemSnapshot {
+        frame_index: 0,
         id,
         file_path,
         roll_id,
@@ -16955,6 +17819,7 @@ fn render_contact_sheet_snapshot(
         || is_smart_auto_compatibility(&snapshot.pipeline_state)
     {
         let mut transformed = decode_export_source(&snapshot.file_path)?;
+        let canonical_size = transformed.dimensions();
         if let Some(lens) = export_lens(&snapshot.file_path, &params, false)? {
             lens.apply_u16(&mut transformed, &params.lens_correction);
         }
@@ -17002,7 +17867,7 @@ fn render_contact_sheet_snapshot(
         if geom.flip_v {
             transformed = image::imageops::flip_vertical(&transformed);
         }
-        render_shader_equivalent(&transformed, &params, &geom, &base_color, parsed_lut)
+        render_legacy_oriented(&transformed, &params, &geom, &base_color, parsed_lut, Some(canonical_size), None, false)
     } else {
         let decoded_f32 =
             if snapshot.pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
@@ -17055,7 +17920,8 @@ fn render_contact_sheet_snapshot(
         )
     };
 
-    Ok(resize_contact_sheet_frame(rendered, target_long_edge))
+    let framed = compose_frame(rendered, &params.frame, 1.0, snapshot.frame_index, &snapshot.file_path)?;
+    Ok(resize_contact_sheet_frame(framed, target_long_edge))
 }
 
 #[derive(Serialize)]
@@ -17128,6 +17994,7 @@ pub async fn render_contact_sheet_frame(
     .await
     .map_err(|error| format!("Contact sheet snapshot worker failed: {error}"))??;
 
+    snapshot.frame_index = roll_frame_index(Some(&roll), &snapshot.file_path);
     snapshot.resolver_input = pipeline_resolver_input(
         &snapshot.pipeline_state,
         Some(&roll),
@@ -17188,6 +18055,15 @@ pub async fn render_contact_sheet_frame(
 }
 
 #[tauri::command]
+pub fn hdr_heic_available(app_handle: tauri::AppHandle) -> bool {
+    cfg!(all(
+        target_os = "windows",
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )) && app_handle.config().identifier == "com.nexfilm.engine.enhanced"
+}
+
+#[tauri::command]
 pub async fn batch_export_images(
     export_ids: Vec<String>,
     output_dir: String,
@@ -17204,14 +18080,23 @@ pub async fn batch_export_images(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<BatchExportResult, String> {
-    let color_space = validate_export_color_space(&color_space)?.to_string();
+    let export_format = ExportFormat::parse(&format)?;
+    let hdr = export_format == ExportFormat::HeicHdr;
+    if hdr && !hdr_heic_available(app_handle.clone()) {
+        return Err("HDR HEIC export is available in NexFilm Engine Enhanced for Windows".to_string());
+    }
+    let color_space = if hdr {
+        "rec2020".to_string()
+    } else {
+        validate_export_color_space(&color_space)?.to_string()
+    };
+    let diffuse_white = if hdr { HDR_TRANSPORT_WHITE } else { u16::MAX };
     let output_space = parse_output_space(&color_space)
         .ok_or_else(|| format!("Unsupported export color space: {color_space}"))?;
     let output_path = std::path::PathBuf::from(&output_dir);
     if !output_path.is_dir() {
         return Err(format!("Export directory does not exist: {output_dir}"));
     }
-    let export_format = ExportFormat::parse(&format)?;
     let conflict_policy = ExportConflictPolicy::parse(&conflict_policy)?;
     let sharpening = export_sharpening(&sharpening)?;
     // A raw DNG is the untouched camera mosaic: resizing or sharpening it would
@@ -17219,13 +18104,17 @@ pub async fn batch_export_images(
     if !export_format.is_raw_container() {
         export_dimensions(1, 1, &resize_mode, long_edge, allow_upscale)?;
     }
-    if export_format == ExportFormat::Jpeg && !(1..=100).contains(&quality) {
-        return Err("JPEG quality must be between 1 and 100".to_string());
+    if matches!(export_format, ExportFormat::Jpeg | ExportFormat::HeicHdr)
+        && !(1..=100).contains(&quality)
+    {
+        let codec = if hdr { "HEIC" } else { "JPEG" };
+        return Err(format!("{codec} quality must be between 1 and 100"));
     }
     let count = export_ids.len();
     if count == 0 {
         return Ok(BatchExportResult {
             exported: 0,
+            gpu_sharpened: 0,
             skipped: 0,
             failed: 0,
             output_dir,
@@ -17253,6 +18142,8 @@ pub async fn batch_export_images(
     let calibration_profiles = tokio::task::spawn_blocking(load_calibration_profile_views)
         .await
         .map_err(|error| format!("Calibration profile worker failed: {error}"))??;
+    let package = app_handle.package_info();
+    let software = format!("{} {}", package.name, package.version);
     let progress_app = app_handle.clone();
     let identities = export_ids
         .iter()
@@ -17298,6 +18189,7 @@ pub async fn batch_export_images(
                     })?;
             clear_retired_legacy_domain(&mut pipeline_state);
             snapshots.push(ExportItemSnapshot {
+                frame_index: 0,
                 id,
                 file_path,
                 roll_id,
@@ -17338,6 +18230,7 @@ pub async fn batch_export_images(
     let mut resolution_warnings = Vec::new();
     for (index, snapshot) in export_snapshots.iter_mut().enumerate() {
         let roll = rolls.iter().find(|roll| roll.roll_id == snapshot.roll_id);
+        snapshot.frame_index = roll_frame_index(roll, &snapshot.file_path);
         clear_retired_legacy_domain(&mut snapshot.pipeline_state);
         snapshot.scanner_profile = roll
             .and_then(|roll| roll.scanner_profile_id.as_deref())
@@ -17387,7 +18280,13 @@ pub async fn batch_export_images(
             debug_assert!(snapshot.capture_profile.is_some());
         }
         if write_exif {
-            snapshot.export_metadata = roll.map(ExportMetadata::from);
+            snapshot.export_metadata = roll.map(|roll| {
+                let mut metadata = ExportMetadata::from(roll);
+                if hdr {
+                    metadata.software = Some(software.clone());
+                }
+                metadata
+            });
         }
         let stem = render_export_name(&naming_template, &snapshot.file_path, roll, index + 1)?;
         if let Some(path) = reserve_export_path(
@@ -17441,6 +18340,7 @@ pub async fn batch_export_images(
 
     let result = tokio::task::spawn_blocking(move || {
         let success_count = std::sync::atomic::AtomicUsize::new(0);
+        let gpu_sharpened_count = AtomicUsize::new(0);
         let failures = Mutex::new(Vec::<String>::new());
         let warnings = Mutex::new(resolution_warnings);
         let _ = progress_app.emit(
@@ -17461,6 +18361,15 @@ pub async fn batch_export_images(
                 }),
             );
         };
+
+        #[cfg(windows)]
+        if !export_snapshots.is_empty()
+            && !export_format.is_raw_container()
+            && sharpening.is_some()
+            && (resize_mode == "original" || u64::from(long_edge).pow(2) >= GPU_SHARPEN_MIN_PIXELS)
+        {
+            prewarm_export_gpu();
+        }
 
         // Process one full-resolution image at a time. Each image still uses
         // Rayon internally, but the outer loop is deliberately sequential so
@@ -17489,6 +18398,7 @@ pub async fn batch_export_images(
                 let outcome = write_raw_dng_export(
                     &file_path,
                     &snapshot.output_path,
+                    &software,
                     snapshot.export_metadata.as_ref(),
                 );
                 match outcome {
@@ -17619,7 +18529,7 @@ pub async fn batch_export_images(
                             }
                         }
                         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
-                        let rendered_display = render_f32_shader_equivalent(
+                        let rendered_display = render_f32_oriented(
                             &input,
                             quality_mask.as_ref(),
                             params,
@@ -17633,8 +18543,26 @@ pub async fn batch_export_images(
                                 .map(str::trim)
                                 .filter(|path| !path.is_empty())
                                 .and_then(|path| parsed_luts.get(path)),
+                            true,
+                            None,
+                            None,
+                            hdr,
                         );
-                        let mut out_buffer = rendered_display;
+                        let mut out_buffer = match compose_frame_with_white(
+                            rendered_display,
+                            &params.frame,
+                            1.0,
+                            snapshot.frame_index,
+                            &snapshot.file_path,
+                            diffuse_white,
+                        ) {
+                            Ok(image) => image,
+                            Err(error) => {
+                                lock_mutex(&failures).push(modern_export_failure("frame", &file_path, error));
+                                finish_export_frame("frame", &snapshot.id);
+                                return;
+                            }
+                        };
                         let (width, height) = out_buffer.dimensions();
                         let (target_width, target_height) = match export_dimensions(
                             width, height, &resize_mode, long_edge, allow_upscale,
@@ -17653,9 +18581,7 @@ pub async fn batch_export_images(
                         if (target_width, target_height) != (width, height) {
                             out_buffer = image::imageops::resize(&out_buffer, target_width, target_height, image::imageops::FilterType::Lanczos3);
                         }
-                        if let Some((sigma, amount)) = sharpening {
-                            apply_usm(&mut out_buffer, sigma, amount);
-                        }
+                        let gpu_sharpened = apply_export_sharpening(&mut out_buffer, sharpening);
                         let out_buffer =
                             match encode_export_output(out_buffer, export_format, output_space) {
                             Ok(buffer) => buffer,
@@ -17675,8 +18601,14 @@ pub async fn batch_export_images(
                             export_format,
                             output_space,
                             quality,
+                            &software,
                         ) {
-                            Ok(()) => { success_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+                            Ok(()) => {
+                                success_count.fetch_add(1, Ordering::SeqCst);
+                                if gpu_sharpened {
+                                    gpu_sharpened_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                             Err(error) => lock_mutex(&failures).push(modern_export_failure(
                                 "write",
                                 &file_path,
@@ -17688,6 +18620,7 @@ pub async fn batch_export_images(
                     }
 
                     let mut transformed = original;
+                    let canonical_size = transformed.dimensions();
                     match export_lens(&file_path, params, false) {
                         Ok(Some(lens)) => lens.apply_u16(&mut transformed, &params.lens_correction),
                         Ok(None) => {},
@@ -17750,16 +18683,33 @@ pub async fn batch_export_images(
                         .map(str::trim)
                         .filter(|path| !path.is_empty())
                         .and_then(|path| parsed_luts.get(path));
-                    let rendered_display = render_shader_equivalent(
+                    let rendered_display = render_legacy_oriented(
                         &transformed,
                         params,
                         &geom_owned,
                         &base_color,
                         export_lut,
+                        Some(canonical_size),
+                        None,
+                        hdr,
                     );
                     // Resize and output sharpening intentionally preserve the
                     // legacy display-referred grading contract.
-                    let mut out_buffer = rendered_display;
+                    let mut out_buffer = match compose_frame_with_white(
+                        rendered_display,
+                        &params.frame,
+                        1.0,
+                        snapshot.frame_index,
+                        &snapshot.file_path,
+                        diffuse_white,
+                    ) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            lock_mutex(&failures).push(modern_export_failure("frame", &file_path, error));
+                            finish_export_frame("frame", &snapshot.id);
+                            return;
+                        }
+                    };
 
                     let (width, height) = out_buffer.dimensions();
                     let (target_width, target_height) = match export_dimensions(
@@ -17799,9 +18749,7 @@ pub async fn batch_export_images(
                         );
                     }
 
-                    if let Some((sigma, amount)) = sharpening {
-                        apply_usm(&mut out_buffer, sigma, amount);
-                    }
+                    let gpu_sharpened = apply_export_sharpening(&mut out_buffer, sharpening);
 
                     out_buffer = match encode_export_output(out_buffer, export_format, output_space) {
                         Ok(buffer) => buffer,
@@ -17825,9 +18773,13 @@ pub async fn batch_export_images(
                         export_format,
                         output_space,
                         quality,
+                        &software,
                     ) {
                         Ok(()) => {
-                            success_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            success_count.fetch_add(1, Ordering::SeqCst);
+                            if gpu_sharpened {
+                                gpu_sharpened_count.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         Err(error) => lock_mutex(&failures).push(error),
                     }
@@ -17848,6 +18800,7 @@ pub async fn batch_export_images(
             .unwrap_or_else(|error| error.into_inner());
         BatchExportResult {
             exported: success_count.into_inner(),
+            gpu_sharpened: gpu_sharpened_count.into_inner(),
             skipped: skipped_count,
             failed: failures.len(),
             output_dir,
@@ -21610,17 +22563,25 @@ fn load_all_image_states_from_connection(
     state: &crate::app_state::EngineState,
     connection: &rusqlite::Connection,
 ) -> Result<(), String> {
+    restore_image_states(state, connection, None)
+}
+
+pub(crate) fn restore_image_states(
+    state: &crate::app_state::EngineState,
+    connection: &rusqlite::Connection,
+    roll_id: Option<&str>,
+) -> Result<(), String> {
     let mut statement = connection
         .prepare(
             "SELECT roll_id, file_path,
                     COALESCE(embedded_thumb_base64, thumbnail_base64),
                     rendered_thumb_base64,
                     params, geom, base_color, pipeline_state
-             FROM image_states",
+             FROM image_states WHERE ?1 IS NULL OR roll_id = ?1",
         )
         .map_err(|error| format!("Failed to prepare image-state restore: {error}"))?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([roll_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -22291,11 +23252,49 @@ fn orient_legacy_thumbnail_source(
     transformed
 }
 
+#[cfg(test)]
 fn render_processed_thumbnail_image(item: &FilmItem) -> Option<ImageBuffer<Rgb<u16>, Vec<u16>>> {
-    let mut effective_pipeline = item.effective_pipeline_state().clone();
-    clear_retired_legacy_domain(&mut effective_pipeline);
+    render_indexed_processed_thumbnail_image(item, 0)
+}
+
+fn render_indexed_processed_thumbnail_image(
+    item: &FilmItem,
+    frame_index: u32,
+) -> Option<ImageBuffer<Rgb<u16>, Vec<u16>>> {
     let geom = sanitize_thumbnail_geometry(item.geom.clone());
     let params = &item.params;
+    let rendered = render_retained_positive(item, params, &geom, None, None)?;
+
+    let scale = if params.frame.needs_reference_dimensions() {
+        let proxy = item.proxy_image.as_ref().map(|proxy| proxy.dimensions()).unwrap_or(rendered.dimensions());
+        let native = native_crop_dimensions(&item.file_path, proxy, &geom);
+        rendered.width().max(rendered.height()) as f32 / native.0.max(native.1) as f32
+    } else {
+        1.0
+    };
+    let rendered = compose_frame(rendered, &params.frame, scale, frame_index, &item.file_path).ok()?;
+    let (width, height) = rendered.dimensions();
+    let ratio = THUMBNAIL_LONG_EDGE as f32 / width.max(height).max(1) as f32;
+    if (ratio - 1.0).abs() < 0.001 {
+        return Some(rendered);
+    }
+    Some(image::imageops::resize(
+        &rendered,
+        (width as f32 * ratio).max(1.0) as u32,
+        (height as f32 * ratio).max(1.0) as u32,
+        FilterType::Triangle,
+    ))
+}
+
+fn render_retained_positive(
+    item: &FilmItem,
+    params: &TuningParams,
+    geom: &GeometryState,
+    overlay: Option<(&str, bool)>,
+    output_limit: Option<u32>,
+) -> Option<ImageBuffer<Rgb<u16>, Vec<u16>>> {
+    let mut effective_pipeline = item.effective_pipeline_state().clone();
+    clear_retired_legacy_domain(&mut effective_pipeline);
     let lut_path = params
         .lut
         .lut_path
@@ -22317,11 +23316,12 @@ fn render_processed_thumbnail_image(item: &FilmItem) -> Option<ImageBuffer<Rgb<u
         || is_smart_auto_compatibility(&effective_pipeline)
         || (effective_pipeline.contract == ProcessingContract::SmartAutoProPhotoV11
             && item.prophoto_estimate_proxy.is_none());
-    let rendered = if legacy_source {
+    Some(if legacy_source {
         let source = item.proxy_image.as_ref()?;
         let source = thumbnail_working_u16(source);
-        let transformed = orient_legacy_thumbnail_source(source, &geom);
-        render_shader_equivalent(&transformed, params, &geom, &item.base_color, lut.as_ref())
+        let canonical_size = source.dimensions();
+        let transformed = orient_legacy_thumbnail_source(source, geom);
+        render_legacy_oriented(&transformed, params, geom, &item.base_color, lut.as_ref(), Some(canonical_size), overlay, false)
     } else if effective_pipeline.contract == ProcessingContract::CaptureCorrectedV11 {
         let source = item.relative_transmission_proxy.as_ref()?;
         let (width, height) = source.dimensions();
@@ -22329,46 +23329,78 @@ fn render_processed_thumbnail_image(item: &FilmItem) -> Option<ImageBuffer<Rgb<u
         if quality.valid.len() != width as usize * height as usize {
             return None;
         }
-        render_f32_shader_equivalent_with_camera_rolloff(
+        render_f32_oriented(
             source,
             Some(quality),
             params,
-            &geom,
+            geom,
             &item.base_color,
             &effective_pipeline,
             lut.as_ref(),
             true,
+            overlay,
+            output_limit,
+            false,
         )
     } else {
         let source = item.prophoto_estimate_proxy.as_ref()?;
-        let source = thumbnail_working_f32(source);
-        render_f32_shader_equivalent_with_camera_rolloff(
-            &source,
+        let resized;
+        let source = if output_limit.is_none() {
+            resized = thumbnail_working_f32(source);
+            &resized
+        } else {
+            source
+        };
+        render_f32_oriented(
+            source,
             None,
             params,
-            &geom,
+            geom,
             &item.base_color,
             &effective_pipeline,
             lut.as_ref(),
             true,
+            overlay,
+            output_limit,
+            false,
         )
-    };
+    })
+}
 
-    let (width, height) = rendered.dimensions();
-    let ratio = THUMBNAIL_LONG_EDGE as f32 / width.max(height).max(1) as f32;
-    if (ratio - 1.0).abs() < 0.001 {
-        return Some(rendered);
-    }
-    Some(image::imageops::resize(
-        &rendered,
-        (width as f32 * ratio).max(1.0) as u32,
-        (height as f32 * ratio).max(1.0) as u32,
-        FilterType::Triangle,
-    ))
+#[tauri::command]
+pub async fn render_local_mask_preview(
+    id: String,
+    params: TuningParams,
+    geom: GeometryState,
+    overlay_id: Option<String>,
+    overlay_mode: Option<String>,
+    long_edge: u32,
+    state: State<'_, EngineState>,
+) -> Result<String, String> {
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    tokio::task::spawn_blocking(move || {
+        let rendered = {
+            let item = read_lock(&item_arc);
+            let geom = sanitize_thumbnail_geometry(geom);
+            let overlay = overlay_id.as_deref().map(|id| (id, overlay_mode.as_deref() == Some("mono")));
+            render_retained_positive(
+                &item, &params, &geom, overlay, Some(long_edge.clamp(400, 1600)),
+            )
+            .ok_or_else(|| "Local mask preview source is not ready".to_string())?
+        };
+        encode_developed_jpeg(&rendered, 94).ok_or_else(|| "Local mask preview encoding failed".to_string())
+    }).await.map_err(|error| format!("Local mask preview worker failed: {error}"))?
 }
 
 pub fn generate_processed_thumbnail(item: &FilmItem) -> Option<String> {
-    let thumb = render_processed_thumbnail_image(item)?;
+    generate_indexed_processed_thumbnail(item, 0)
+}
+
+fn generate_indexed_processed_thumbnail(item: &FilmItem, frame_index: u32) -> Option<String> {
+    encode_developed_jpeg(&render_indexed_processed_thumbnail_image(item, frame_index)?, 70)
+}
+
+fn encode_developed_jpeg(thumb: &ImageBuffer<Rgb<u16>, Vec<u16>>, quality: u8) -> Option<String> {
     let (width, height) = thumb.dimensions();
     let mut thumb_8bit = RgbImage::new(width, height);
     for (target, source) in thumb_8bit
@@ -22382,7 +23414,7 @@ pub fn generate_processed_thumbnail(item: &FilmItem) -> Option<String> {
     }
     let mut cursor = std::io::Cursor::new(Vec::new());
     thumb_8bit
-        .write_to(&mut cursor, image::ImageOutputFormat::Jpeg(70))
+        .write_to(&mut cursor, image::ImageOutputFormat::Jpeg(quality))
         .ok()?;
     Some(general_purpose::STANDARD.encode(cursor.into_inner()))
 }
@@ -23751,7 +24783,7 @@ mod import_contract_tests {
         let root = import_contract_root("dng-layout");
         let path = root.join("frame.dng");
         let source = ImageBuffer::from_pixel(2, 2, Rgb([10_000u16, 20_000, 30_000]));
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
         let path_text = path.to_string_lossy().to_string();
 
         assert_eq!(dng_sample_kind(&path_text), DngSampleKind::LinearRaw);
@@ -23791,7 +24823,7 @@ mod import_contract_tests {
         let root = import_contract_root("dng-resolver-kind");
         let path = root.join("frame.dng");
         let source = ImageBuffer::from_pixel(2, 2, Rgb([10_000u16, 20_000, 30_000]));
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
         let path_text = path.to_string_lossy().to_string();
         let profile = crate::capability_resolver::ResolverProfile {
             profile_id: "profile-a".to_string(),
@@ -23851,7 +24883,7 @@ mod import_contract_tests {
                 36_000 + y as u16 * 700,
             ])
         });
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
         let path_text = path.to_string_lossy().to_string();
 
         let directory = read_classic_tiff_directory(&path_text, 0).unwrap();
@@ -24305,7 +25337,7 @@ mod import_contract_tests {
         let root = import_contract_root("linear-dng-scale-parity");
         let path = root.join("frame.dng");
         let source = ImageBuffer::from_pixel(8, 4, Rgb([18_000u16, 24_000, 30_000]));
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
         let path_text = path.to_string_lossy().to_string();
 
         let proxy = decode_scanner_profiled_estimate_image_buffer(
@@ -24352,7 +25384,7 @@ mod import_contract_tests {
         let root = import_contract_root("legacy-linear-dng");
         let path = root.join("frame.dng");
         let source = ImageBuffer::from_pixel(2, 2, Rgb([10_000u16, 20_000, 30_000]));
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
         let path_text = path.to_string_lossy().to_string();
 
         let legacy = decode_reduced_dng_for_working_space(&path_text, u32::MAX).unwrap();
@@ -27888,6 +28920,7 @@ mod import_contract_tests {
         // applied to the canvas-persisted state. Field equality below is the
         // export-reads-persisted-state contract.
         let parity_snapshot = ExportItemSnapshot {
+            frame_index: 0,
             id: "parity".to_string(),
             file_path: frame.clone(),
             roll_id: "LOOSE_DEFAULT".to_string(),
@@ -33500,6 +34533,43 @@ mod import_contract_tests {
     }
 
     #[test]
+    fn inversion_region_keeps_its_mapping_when_the_roll_pipeline_is_resolved() {
+        let anchors = complete_roll_analysis_anchors();
+        let mut state = PipelineState::from_roll_anchors(anchors.clone());
+        let resolution = resolve_pipeline(&PipelineResolverInput {
+            persisted_contract: state.contract,
+            roll_profile_id: None,
+            profile: None,
+            image_kind: PipelineImageKind::RawBayer,
+            density_anchors: anchors.clone(),
+            raw_decode_version: RAW_DECODE_VERSION,
+            working_basis: Default::default(),
+            runtime_failure: None,
+        });
+        let baseline = super::state_from_resolution(&state, &resolution);
+        assert_eq!(
+            baseline.render_mapping.mode,
+            crate::app_state::RenderMode::RollAnchored
+        );
+
+        let selected = crate::app_state::ContentRange {
+            low: [0.3; 3],
+            high: [1.1; 3],
+            source_scope: crate::app_state::ContentRangeScope::InversionRegion,
+            percentile_method: "co_sited_2pct_v1".to_string(),
+        };
+        state.render_mapping.mode = crate::app_state::RenderMode::PreserveTone;
+        state.render_mapping.density_low = selected.low;
+        state.render_mapping.density_high = selected.high;
+        state.content_range = Some(selected.clone());
+
+        let rebuilt = super::state_from_resolution(&state, &resolution);
+        assert_eq!(rebuilt.render_mapping, state.render_mapping);
+        assert_eq!(rebuilt.content_range, Some(selected));
+        assert_eq!(rebuilt.density_anchors, anchors);
+    }
+
+    #[test]
     fn complete_roll_geometry_change_keeps_the_fixed_mapping() {
         let anchors = complete_roll_analysis_anchors();
         let previous = GeometryState::default();
@@ -34097,6 +35167,7 @@ mod import_contract_tests {
         let mut state = PipelineState::smart_auto();
         state.processing_report.fallback_reasons = vec!["camera_matrix_unresolved".to_string()];
         let result = super::PreparedProxyResult {
+            native_size_limited: false,
             long_edge: 2560,
             pipeline_state: state,
         };
@@ -36506,6 +37577,55 @@ mod export_contract_tests {
     }
 
     #[test]
+    fn export_sharpening_small_image_uses_cpu() {
+        let mut image = ImageBuffer::from_fn(33, 17, |x, y| {
+            let value = (x * 933 + y * 1237) as u16;
+            Rgb([value, value.rotate_left(7), !value])
+        });
+        let mut reference = image.clone();
+        assert!(!super::apply_export_sharpening(&mut image, None));
+        assert_eq!(image, reference);
+        super::apply_usm(&mut reference, 1.0, 0.5);
+        assert!(!super::apply_export_sharpening(&mut image, Some((1.0, 0.5))));
+        assert_eq!(image, reference);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hardware benchmark: run release with --ignored --nocapture"]
+    fn gpu_sharpen_benchmark() {
+        use std::time::Instant;
+
+        super::init_background_limits();
+        println!("gpu_sharpen benchmark Rayon threads={}", rayon::current_num_threads());
+        for (width, height) in [(1921, 1081), (3841, 2161), (6001, 4001)] {
+            let source = ImageBuffer::from_fn(width, height, |x, y| {
+                let hash = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b);
+                let pixel = (hash ^ hash.rotate_left(13)) as u16;
+                Rgb([pixel, pixel.rotate_left(5), !pixel])
+            });
+            for preset in ["low", "standard", "high"] {
+                let (sigma, amount) = super::export_sharpening(preset).unwrap().unwrap();
+                let mut reference = source.clone();
+                let start = Instant::now();
+                super::apply_usm(&mut reference, sigma, amount);
+                let cpu = start.elapsed();
+                for run in ["first", "warm"] {
+                    let mut gpu_image = source.clone();
+                    let start = Instant::now();
+                    assert!(super::try_gpu_sharpen(&mut gpu_image, sigma, amount),
+                        "GPU sharpening unavailable for {width}x{height} ({preset})");
+                    let gpu = start.elapsed();
+                    let max_error = gpu_image.as_raw().iter().zip(reference.as_raw())
+                        .map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    println!("gpu_sharpen {width}x{height} {preset} {run}: cpu={cpu:?} gpu={gpu:?} max_error={max_error}");
+                    assert!(max_error <= 2, "maximum RGB16 channel error {max_error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parallel_gaussian_blur_matches_reference_filter() {
         let mut source = ImageBuffer::new(11, 7);
         for (index, pixel) in source.pixels_mut().enumerate() {
@@ -37104,7 +38224,7 @@ mod export_contract_tests {
             ])
         });
         let path = root.join("frame.dng");
-        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, None).unwrap();
+        write_linear_dng_export(&source, &path, ColorSpaceId::DisplayP3, "NexFilm Tests", None).unwrap();
 
         let directory = read_classic_tiff_directory(path.to_string_lossy().as_ref(), 0).unwrap();
         assert_eq!(directory.photometric, 34892);
@@ -37122,15 +38242,16 @@ mod export_contract_tests {
 
     #[test]
     fn srgb_export_preserves_the_display_referred_positive_signal() {
-        let source = ImageBuffer::from_pixel(1, 1, Rgb([11_796, 32_768, 48_168]));
-        let encoded =
-            encode_export_buffer(source.clone(), crate::color_science::ColorSpaceId::SRgb).unwrap();
-        for channel in 0..3 {
-            assert!(
-                (encoded.get_pixel(0, 0)[channel] as i32 - source.get_pixel(0, 0)[channel] as i32)
-                    .abs()
-                    <= 1
-            );
+        let source = ImageBuffer::from_fn(256, 256, |x, y| {
+            let sample = (y * 256 + x) as u16;
+            Rgb([sample, sample ^ 0x0fff, u16::MAX - sample])
+        });
+        let allocation = source.as_raw().as_ptr();
+        let encoded = encode_export_buffer(source, ColorSpaceId::SRgb).unwrap();
+        assert_eq!(encoded.as_raw().as_ptr(), allocation);
+        for (x, y, pixel) in encoded.enumerate_pixels() {
+            let sample = (y * 256 + x) as u16;
+            assert_eq!(*pixel, Rgb([sample, sample ^ 0x0fff, u16::MAX - sample]));
         }
     }
 
@@ -37427,6 +38548,7 @@ mod export_contract_tests {
             film_stock: "Kodak Portra 400".to_string(),
             camera: "Nikon F3".to_string(),
             date: "2026-08-03".to_string(),
+            software: None,
         };
         for (format, name) in [
             (ExportFormat::Jpeg, "frame.jpg"),
@@ -38195,7 +39317,7 @@ mod input_domain_round_trip_tests {
     fn a_linear_dng_export_returns_as_linear_light() {
         let root = temp_root("dng-linear");
         let path = root.join("frame.dng");
-        write_linear_dng_export(&sample_image(), &path, ColorSpaceId::ProPhotoRgb, None).unwrap();
+        write_linear_dng_export(&sample_image(), &path, ColorSpaceId::ProPhotoRgb, "NexFilm Tests", None).unwrap();
 
         let domain = resolve_input_domain(path.to_string_lossy().as_ref(), None);
         assert_eq!(domain.primaries, InputPrimaries::ProPhotoRgb);
@@ -38256,7 +39378,7 @@ mod input_domain_round_trip_tests {
         .expect("a corrupt ICC must fall back to the existing direct decode");
 
         let dng_path = root.join("frame.dng");
-        write_linear_dng_export(&sample_image(), &dng_path, ColorSpaceId::SRgb, None).unwrap();
+        write_linear_dng_export(&sample_image(), &dng_path, ColorSpaceId::SRgb, "NexFilm Tests", None).unwrap();
         corrupt_embedded_icc(&dng_path);
         let dng_path_string = dng_path.to_string_lossy().to_string();
         let dng_domain = resolve_linear_raw_dng_domain(&dng_path_string).input_domain;
@@ -38510,6 +39632,7 @@ mod export_readonly_contract_tests {
         let mut geom = GeometryState::default();
         geom.angle = 3.5;
         let snapshot = ExportItemSnapshot {
+            frame_index: 0,
             id: "img_test".to_string(),
             file_path: "frame.tif".to_string(),
             roll_id: "roll-test".to_string(),
@@ -38750,6 +39873,7 @@ mod export_readonly_contract_tests {
                 .unwrap();
         clear_retired_legacy_domain(&mut pipeline_state);
         let mut snapshot = ExportItemSnapshot {
+            frame_index: 0,
             id: "img_test".to_string(),
             file_path: frame_path_str.clone(),
             roll_id: "roll-test".to_string(),
@@ -38815,6 +39939,7 @@ mod export_readonly_contract_tests {
             ExportFormat::Jpeg,
             ColorSpaceId::SRgb,
             90,
+            "NexFilm Tests",
         )
         .unwrap();
         assert!(

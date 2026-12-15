@@ -10,6 +10,12 @@ pub const FILM_BASE_MODULE: &str = "base_color";
 pub const MANUAL_BASE_MODULE: &str = "manual_film_base";
 pub const TONAL_MODULE: &str = "tonal_balance";
 pub const LENS_MODULE: &str = "lens_correction";
+pub const ROLL_LENS_MODULE: &str = "roll_lens_correction";
+pub const GLOBAL_COLOR_MODULE: &str = "global_color";
+pub const HSL_MODULE: &str = "color_hsl";
+pub const FRAME_MODULE: &str = "frame";
+pub const MASKS_MODULE: &str = "masks";
+pub const POINT_COLOR_MODULE: &str = "point_colors";
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ImageKey {
@@ -20,6 +26,7 @@ pub struct ImageKey {
 #[derive(Clone, Debug, Serialize)]
 pub struct BatchCopyResult {
     pub updated: usize,
+    pub masks_need_selection: usize,
     pub targets: Vec<ImageKey>,
     pub modules: Vec<String>,
 }
@@ -67,6 +74,7 @@ pub fn copy_settings_transaction(
         return Ok(BatchCopyCommit {
             result: BatchCopyResult {
                 updated: 0,
+                masks_need_selection: 0,
                 targets,
                 modules: modules.to_vec(),
             },
@@ -117,6 +125,7 @@ pub fn copy_settings_transaction(
     let source_base_color = source_film_base.as_deref().filter(|base| !base.is_empty());
     let mut inherited_targets = Vec::new();
     let mut tuning = Vec::new();
+    let mut masks_need_selection = 0;
     let copies = |name| modules.iter().any(|module| module == name);
     let read_tuning = |key: &ImageKey| -> Result<TuningParams, String> {
         let json: String = transaction
@@ -128,19 +137,103 @@ pub fn copy_settings_transaction(
             .map_err(|error| format!("Failed to read tuning parameters: {error}"))?;
         serde_json::from_str(&json).map_err(|error| format!("Invalid tuning parameters: {error}"))
     };
-    let source_tuning = (copies(LENS_MODULE) || copies(TONAL_MODULE) || copies(MANUAL_BASE_MODULE))
-        .then(|| read_tuning(source))
-        .transpose()?;
+    let roll_lens = copies(ROLL_LENS_MODULE);
+    let source_tuning = (roll_lens
+        || [
+            LENS_MODULE,
+            TONAL_MODULE,
+            MANUAL_BASE_MODULE,
+            GLOBAL_COLOR_MODULE,
+            HSL_MODULE,
+            POINT_COLOR_MODULE,
+            FRAME_MODULE,
+            MASKS_MODULE,
+        ]
+        .into_iter()
+        .any(copies))
+    .then(|| read_tuning(source))
+    .transpose()?;
+    let mut applied_targets = Vec::with_capacity(targets.len());
 
-    for target in &targets {
+    for target in targets {
+        if roll_lens {
+            let src_params = source_tuning
+                .as_ref()
+                .expect("roll lens settings were read");
+            let settings = &src_params.lens_correction;
+            // Evaluate each frame with its own EXIF and effective capture limitations.
+            if target.roll_id != source.roll_id
+                || !crate::commands::external_lens_supported(&target.file_path, false)
+            {
+                continue;
+            }
+            let pipeline: String = transaction
+                .query_row(
+                    "SELECT pipeline_state FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                    params![target.roll_id, target.file_path],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("Failed to read target pipeline state: {error}"))?;
+            let pipeline: PipelineState = serde_json::from_str(&pipeline)
+                .map_err(|error| format!("Invalid target pipeline state: {error}"))?;
+            if pipeline.contract == crate::app_state::ProcessingContract::CaptureCorrectedV11
+                || (settings.enabled
+                    && (!crate::lens_correction::roll_settings_match(
+                        &source.file_path,
+                        &target.file_path,
+                        settings,
+                    ) || !matches!(
+                        crate::lens_correction::resolve(&target.file_path, settings, true, false),
+                        Ok((_, Some(_)))
+                    )))
+            {
+                continue;
+            }
+        }
+        let target = &target;
         if let Some(source_params) = &source_tuning {
             let mut next = read_tuning(target)?;
-            if copies(LENS_MODULE) && next.lens_correction != source_params.lens_correction {
+            if (roll_lens || copies(LENS_MODULE))
+                && next.lens_correction != source_params.lens_correction
+            {
                 next.lens_correction = source_params.lens_correction.clone();
                 next.manual_film_base = None;
             }
             if copies(TONAL_MODULE) {
                 next.tonal_balance = source_params.tonal_balance.clone();
+            }
+            if copies(GLOBAL_COLOR_MODULE) {
+                next.global_rgb = source_params.global_rgb;
+                next.tone.temperature = source_params.tone.temperature;
+                next.tone.tint = source_params.tone.tint;
+            }
+            if copies(HSL_MODULE) {
+                next.color_hsl = source_params.color_hsl;
+            }
+            if copies(FRAME_MODULE) {
+                next.frame = source_params.frame.clone();
+            }
+            if copies(MASKS_MODULE) {
+                next.masks = crate::local_masks::for_target(&source_params.masks);
+                if next
+                    .masks
+                    .iter()
+                    .flat_map(|mask| &mask.components)
+                    .any(|component| {
+                        matches!(
+                            &component.selection,
+                            crate::local_masks::Selection::Ai {
+                                needs_reselect: true,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    masks_need_selection += 1;
+                }
+            }
+            if copies(POINT_COLOR_MODULE) {
+                next.point_colors = source_params.point_colors.clone();
             }
             if copies(MANUAL_BASE_MODULE) {
                 let sample = source_params
@@ -281,6 +374,7 @@ pub fn copy_settings_transaction(
                 inherited_targets.push(target.clone());
             }
         }
+        applied_targets.push(target.clone());
     }
 
     transaction
@@ -289,8 +383,9 @@ pub fn copy_settings_transaction(
 
     Ok(BatchCopyCommit {
         result: BatchCopyResult {
-            updated: targets.len(),
-            targets,
+            updated: applied_targets.len(),
+            masks_need_selection,
+            targets: applied_targets,
             modules: modules.to_vec(),
         },
         geometry: source_geometry,
@@ -344,6 +439,12 @@ fn validate_modules(modules: &[String]) -> Result<(), String> {
                 | MANUAL_BASE_MODULE
                 | TONAL_MODULE
                 | LENS_MODULE
+                | ROLL_LENS_MODULE
+                | GLOBAL_COLOR_MODULE
+                | HSL_MODULE
+                | POINT_COLOR_MODULE
+                | FRAME_MODULE
+                | MASKS_MODULE
         )
     }) {
         return Err(format!("Unsupported settings module: {module}"));

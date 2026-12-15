@@ -1423,3 +1423,26 @@ mod tests {
         assert!(window > soften);
     }
 }
+
+
+/// Each endpoint adjustment tapers quadratically to zero at middle gray.
+pub fn adjust_tone_endpoints(rgb: [f32; 3], whites: f32, blacks: f32) -> [f32; 3] {
+    if whites == 0.0 && blacks == 0.0 {
+        return rgb;
+    }
+    let whites = whites.clamp(-1.0, 1.0);
+    let blacks = blacks.clamp(-1.0, 1.0);
+    rgb.map(|value| {
+        let high = (2.0 * value - 1.0).clamp(0.0, 1.0);
+        let low = (1.0 - 2.0 * value).clamp(0.0, 1.0);
+        (value + 0.2 * (whites * high * high + blacks * low * low)).clamp(0.0, 1.0)
+    })
+}
+
+#[test]
+fn tone_endpoints_preserve_middle_gray_and_isolate_each_half() {
+    let ramp = [0.0, 0.5, 1.0];
+    assert_eq!(adjust_tone_endpoints(ramp, 0.0, 0.0), ramp);
+    assert_eq!(adjust_tone_endpoints(ramp, -1.0, 0.0), [0.0, 0.5, 0.8]);
+    assert_eq!(adjust_tone_endpoints(ramp, 0.0, 1.0), [0.2, 0.5, 1.0]);
+}

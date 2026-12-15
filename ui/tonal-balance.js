@@ -37,12 +37,29 @@
         return [(raw[0] + shadow) / total, (raw[1] + 0.01 - shadow - highlight) / total, (raw[2] + highlight) / total];
     }
 
+    function handlePositions([center, left, right, softness]) {
+        return [center, clamp(center - left * softness, 0, 100), clamp(center + right * softness, 0, 100)];
+    }
+
+    function graphProjection(width, height) {
+        const left = 42;
+        const right = width - 12;
+        const top = 12;
+        const bottom = height - 34;
+        return {
+            left, right, top, bottom,
+            x: value => left + (right - left) * value / 100,
+            y: weight => bottom - weight * (bottom - top),
+            luminance: pixel => (pixel - left) * 100 / (right - left),
+        };
+    }
+
     function mount({ translate, bindValue, updateTrack, begin, changed, refresh }) {
         const get = id => document.getElementById(id);
         const panel = get('inspector-tonal');
         const canvas = get('tonal-range');
         const context = canvas.getContext('2d');
-        const buttons = Array.from(get('tonal-bands').querySelectorAll('button'));
+        const buttons = Array.from(get('tonal-bands').querySelectorAll('[data-band]'));
         const mask = get('tonal-mask');
         const luminance = get('tonal-luminance');
         const controls = get('tonal-controls');
@@ -105,11 +122,9 @@
 
         const width = canvas.width;
         const height = canvas.height - 22;
-        const curveY = (band, x) => height * (1 - weights(value.bands, x)[band]) * 0.88 + height * 0.06;
-        const handles = band => {
-            const [center, left, right] = value.bands[band].range;
-            return [center, clamp(center - left, 0, 100), clamp(center + right, 0, 100)];
-        };
+        const plot = graphProjection(width, canvas.height);
+        const curveY = (band, x) => plot.y(weights(value.bands, x)[band]);
+        const handles = band => handlePositions(value.bands[band].range);
         function draw() {
             context.clearRect(0, 0, width, canvas.height);
             context.fillStyle = '#1b1b1f';
@@ -119,37 +134,55 @@
                 context.fillStyle = '#48484f';
                 histogram.forEach((count, index) => {
                     const bar = height * count / max;
-                    context.fillRect(index * width / histogram.length, height - bar, width / histogram.length + 0.5, bar);
+                    context.fillRect(plot.x(index * 100 / histogram.length), height - bar, (plot.right - plot.left) / histogram.length + 0.5, bar);
                 });
             }
-            const ramp = context.createLinearGradient(0, 0, width, 0);
+            const ramp = context.createLinearGradient(plot.left, 0, plot.right, 0);
             ramp.addColorStop(0, '#000');
             ramp.addColorStop(1, '#fff');
             context.fillStyle = ramp;
             context.fillRect(0, height, width, 22);
             context.font = '17px sans-serif';
             context.fillStyle = '#fff';
-            context.fillText('0', 5, height + 17);
+            context.fillText('0', plot.left, height + 17);
             context.fillStyle = '#000';
-            context.fillText('100', width - 36, height + 17);
+            context.fillText('100', plot.right - 29, height + 17);
             context.fillStyle = '#a1a1aa';
             context.font = '14px sans-serif';
-            context.fillText('100%', 5, 17);
-            context.fillText('0%', 5, height - 5);
+            context.fillText('100%', 4, plot.top + 5);
+            context.fillText('0%', 13, plot.bottom + 5);
+            context.strokeStyle = '#62626b';
+            context.lineWidth = 1;
+            context.setLineDash([3, 4]);
+            for (const x of handles(selected)) {
+                context.beginPath();
+                context.moveTo(plot.x(x), curveY(selected, x));
+                context.lineTo(plot.x(x), height);
+                context.stroke();
+            }
+            context.setLineDash([]);
             for (const index of [0, 1, 2].filter(i => i !== selected).concat(selected)) {
                 context.strokeStyle = COLORS[index];
                 context.fillStyle = COLORS[index];
                 context.lineWidth = index === selected ? 3 : 1.5;
                 context.beginPath();
-                for (let x = 0; x <= 100; x++) context.lineTo(x * width / 100, curveY(index, x));
+                const knots = handles(index);
+                const samples = Array.from({ length: 101 }, (_, x) => x).concat(knots).sort((a, b) => a - b);
+                for (const x of samples) context.lineTo(plot.x(x), curveY(index, x));
                 context.stroke();
-                handles(index).forEach((x, slot) => {
+                knots.forEach((x, slot) => {
                     if (slot && index !== selected) return;
-                    const point = clamp(x * width / 100, 5, width - 5);
                     context.beginPath();
-                    context.arc(point, curveY(index, x), slot === 0 ? 5 : 4, 0, Math.PI * 2);
+                    context.arc(plot.x(x), curveY(index, x), slot === 0 ? 5 : 4, 0, Math.PI * 2);
                     if (slot === 0) context.fill();
-                    else context.stroke();
+                    else {
+                        context.save();
+                        context.fillStyle = '#1b1b1f';
+                        context.fill();
+                        context.lineWidth = 2;
+                        context.stroke();
+                        context.restore();
+                    }
                 });
             }
         }
@@ -169,7 +202,7 @@
 
         const point = event => {
             const rect = canvas.getBoundingClientRect();
-            return [(event.clientX - rect.left) * 100 / rect.width, (event.clientY - rect.top) * canvas.height / rect.height];
+            return [(event.clientX - rect.left) * width / rect.width, (event.clientY - rect.top) * canvas.height / rect.height];
         };
 
         canvas.addEventListener('pointerdown', event => {
@@ -179,12 +212,13 @@
             for (let band = 0; band < 3; band++) {
                 handles(band).forEach((handle, slot) => {
                     if (slot && band !== selected) return;
-                    near.push({ band, slot, distance: Math.hypot((handle - x) * width / 100, curveY(band, handle) - y) });
+                    near.push({ band, slot, handle, distance: Math.hypot(plot.x(handle) - x, curveY(band, handle) - y) });
                 });
             }
             near.sort((a, b) => a.distance - b.distance);
             if (near[0].distance > 22) {
-                select([0, 1, 2].sort((a, b) => Math.abs(curveY(a, x) - y) - Math.abs(curveY(b, x) - y))[0]);
+                const level = clamp(plot.luminance(x), 0, 100);
+                select([0, 1, 2].sort((a, b) => Math.abs(curveY(a, level) - y) - Math.abs(curveY(b, level) - y))[0]);
                 return;
             }
             drag = { ...near[0], x, started: false };
@@ -198,7 +232,9 @@
             if (!drag.started) begin();
             drag.started = true;
             const range = value.bands[selected].range;
-            const raw = drag.slot === 0 ? x : (drag.slot === 1 ? range[0] - x : x - range[0]);
+            const level = plot.luminance(plot.x(drag.handle) + x - drag.x);
+            const raw = drag.slot === 0 ? level
+                : (drag.slot === 1 ? range[0] - level : level - range[0]) / range[3];
             range[drag.slot] = clamp(Math.round(raw), ...bounds(selected)[drag.slot]);
             commit();
         });
@@ -226,8 +262,8 @@
         draw();
         return {
             get value() { return value; },
-            get mask() { return panel.open && mask.checked ? selected + 1 : 0; },
-            get histogramVisible() { return panel.open && !drag?.started; },
+            get mask() { return panel.open && !panel.hidden && mask.checked ? selected + 1 : 0; },
+            get histogramVisible() { return panel.open && !panel.hidden && !get('tonal-band-controls').hidden && !drag?.started; },
             get dragging() { return !!drag?.started; },
             restore(input) {
                 value = normalize(input);
@@ -246,7 +282,7 @@
         };
     }
 
-    const api = { defaults, normalize, weights, mount };
+    const api = { defaults, normalize, weights, handlePositions, graphProjection, mount };
     if (typeof module === 'object' && module.exports) module.exports = api;
     root.NexFilmTonalBalance = api;
 })(globalThis);

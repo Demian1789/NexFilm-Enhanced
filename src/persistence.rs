@@ -699,7 +699,7 @@ pub fn relocate_image_state_by_normalized_path(
     )
 }
 
-fn insert_roll(connection: &Connection, roll: &Roll, sort_order: usize) -> rusqlite::Result<()> {
+pub(crate) fn insert_roll(connection: &Connection, roll: &Roll, sort_order: usize) -> rusqlite::Result<()> {
     let image_paths = serde_json::to_string(&roll.image_paths)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let density_anchors = serde_json::to_string(&roll.density_anchors)
@@ -888,7 +888,7 @@ pub fn save_calibration_profile(
     transaction.commit()
 }
 
-fn upsert_calibration_profile(
+pub(crate) fn upsert_calibration_profile(
     connection: &Connection,
     profile: &CalibrationConfigProfile,
 ) -> rusqlite::Result<()> {
@@ -1049,6 +1049,11 @@ pub fn save_scanner_profile(
     record: &ScannerProfileRecord,
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
+    insert_scanner_profile(&transaction, record)?;
+    transaction.commit()
+}
+
+pub(crate) fn insert_scanner_profile(transaction: &Connection, record: &ScannerProfileRecord) -> rusqlite::Result<()> {
     let profile = record.profile.clone();
     if profile.profile_id.trim().is_empty() {
         return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
@@ -1067,7 +1072,7 @@ pub fn save_scanner_profile(
          source_digest=excluded.source_digest, payload=excluded.payload, updated_at=excluded.updated_at",
         rusqlite::params![profile.profile_id, record.source_path, record.source_digest, payload, now_timestamp()],
     )?;
-    transaction.commit()
+    Ok(())
 }
 
 pub fn load_scanner_profiles(

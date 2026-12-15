@@ -16,13 +16,24 @@
         );
     }
 
-    function getNeutralExposureOffsets(rawDensity, greenExposure = 0) {
-        const corrected = applyStatusMToPrintingDensity(rawDensity);
-        return [
-            corrected[1] + greenExposure - corrected[0],
-            greenExposure,
-            corrected[1] + greenExposure - corrected[2],
-        ];
+    function getNeutralExposureOffsets(rawDensity, {
+        legacy, dMin, dMax, masterDensity, currentExposure, limit, maxNormalized = 1,
+    }) {
+        const density = legacy ? applyStatusMToPrintingDensity(rawDensity) : rawDensity;
+        const spans = dMax.map((high, i) => high - dMin[i]);
+        const relative = density.map((value, i) => value + masterDensity - dMin[i]);
+        if (!spans.every(span => Number.isFinite(span) && span > 1e-6)
+            || !relative.every(Number.isFinite)) return null;
+        // The renderer normalizes each channel by its own black point and span.
+        // Find a single neutral level all three bounded sliders can reach.
+        const low = Math.max(0, ...relative.map((value, i) => (value - limit) / spans[i]));
+        const high = Math.min(maxNormalized, ...relative.map((value, i) => (value + limit) / spans[i]));
+        if (high <= 0 || low > high) return null;
+        const green = (relative[1] + currentExposure[1]) / spans[1];
+        const target = Math.min(high, Math.max(low, green));
+        return relative.map((value, i) =>
+            Math.min(limit, Math.max(-limit, target * spans[i] - value))
+        );
     }
 
     function densityLuma(rgb) {

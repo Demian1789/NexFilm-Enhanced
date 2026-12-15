@@ -43,6 +43,8 @@
         <div class="menu-group hover:text-zinc-100 px-2 py-1 relative group">
             <button type="button" class="menu-trigger" data-i18n="menu.settingsShort" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-settings-popover">setting</button>
             <div id="menu-settings-popover" role="menu" class="menu-popover absolute left-0 top-full mt-0 hidden group-hover:block bg-[#1C1C1E] border border-[#28282c] shadow-lg rounded w-48 py-1 z-50">
+                <button type="button" class="menu-item" id="menu-project-save" data-i18n="project.save">Save portable roll…</button>
+                <button type="button" class="menu-item" id="menu-project-open" data-i18n="project.open">Open portable roll…</button>
                 <button type="button" class="menu-item px-4 py-1.5 hover:bg-zinc-800 flex justify-between items-center" id="menu-lang-toggle">
                     <span data-i18n="menu.language">Language: EN</span>
                 </button>
@@ -353,11 +355,20 @@
                     </button>
                 </div>
 
+                <div class="preview-size-row">
+                    <label for="preview-size" data-i18n="develop.previewSize">Preview size</label>
+                    <select id="preview-size">
+                        <option value="default" data-i18n="develop.defaultSize">Default size</option>
+                        <option value="native" data-i18n="develop.nativeSize">Original size</option>
+                    </select>
+                </div>
                 <!-- Main Preview -->
                 <div id="preview-viewport" class="flex-1 w-full h-full p-8 flex items-center justify-center overflow-hidden bg-black relative">
                     <div id="canvas-wrapper" class="relative shrink-0" style="display: none; contain: layout style paint; will-change: transform;">
                         <canvas id="dummy-pusher" class="block" style="max-width: 100%; max-height: 100%; object-fit: contain; visibility: hidden; pointer-events: none;"></canvas>
                         <canvas id="preview-canvas" class="absolute top-0 left-0 w-full h-full" style="object-fit: fill; will-change: contents;"></canvas>
+                        <img id="preview-local-masks" alt="" hidden>
+                        <img id="preview-film-frame" hidden alt="">
                         
                         <!-- Missing File UI -->
                         <div id="missing-file-ui" class="absolute inset-0 bg-[#121214] flex-col items-center justify-center hidden z-40">
@@ -454,21 +465,10 @@
                 
             </div>
             
-            <!-- Quick module navigation -->
-            <nav id="develop-module-nav" class="develop-module-nav" aria-label="Develop modules">
-                <div class="module-nav-steps">
-                    <button type="button" class="module-nav-btn is-active" data-target="inspector-scopes" aria-label="Scopes" data-i18n-aria-label="develop.scopes" title="Scopes" data-i18n-title="develop.scopes"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-actions" aria-label="Actions" data-i18n-aria-label="develop.actions" title="Actions" data-i18n-title="develop.actions"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-density" aria-label="Density Limits" data-i18n-aria-label="develop.densityLimits" title="Density Limits" data-i18n-title="develop.densityLimits"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-printer" aria-label="Printer Lights" data-i18n-aria-label="develop.printerLights" title="Printer Lights" data-i18n-title="develop.printerLights"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-curve" aria-label="Tone Curve" data-i18n-aria-label="develop.toneCurve" title="Tone Curve" data-i18n-title="develop.toneCurve"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-aesthetics" aria-label="Aesthetics" data-i18n-aria-label="develop.aesthetics" title="Aesthetics" data-i18n-title="develop.aesthetics"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-detail" aria-label="Detail" data-i18n-aria-label="develop.detail" title="Detail" data-i18n-title="develop.detail"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-sprocket" aria-label="Sprocket Settings" data-i18n-aria-label="develop.sprocketSettings" title="Sprocket Settings" data-i18n-title="develop.sprocketSettings"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-input" aria-label="Input Color Science" data-i18n-aria-label="develop.inputColorScience" title="Input Color Science" data-i18n-title="develop.inputColorScience"><span aria-hidden="true"></span></button>
-                    <button type="button" class="module-nav-btn" data-target="inspector-print" aria-label="Print Film Emulation" data-i18n-aria-label="develop.printFilmEmulation" title="Print Film Emulation" data-i18n-title="develop.printFilmEmulation"><span aria-hidden="true"></span></button>
-                </div>
-                <button id="develop-module-slider" class="module-nav-slider" type="button" role="scrollbar" aria-controls="develop-inspector" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Scroll develop controls" title="Drag to scroll develop controls"></button>
+            <!-- Inspector page navigation -->
+            <nav id="develop-module-nav" class="develop-module-nav" aria-label="Inspector pages" data-i18n-aria-label="inspector.navigation">
+                <div class="module-nav-steps"></div>
+                <button id="develop-module-slider" class="module-nav-slider" type="button" role="scrollbar" aria-controls="inspector-controls" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Scroll inspector controls" data-i18n-aria-label="inspector.scroll" title="Scroll inspector controls" data-i18n-title="inspector.scroll"></button>
             </nav>
 
             <!-- Filmstrip Carousel -->
@@ -584,6 +584,15 @@
                 </aside>
                 
                 <!-- Histogram / Waveform Area -->
+                <nav id="inspector-pages" aria-label="Develop tools" data-i18n-aria-label="inspector.pages">
+                    <button type="button" data-inspector-tab="develop" aria-pressed="true" data-i18n="inspector.develop">Invert</button>
+                    <button type="button" data-inspector-tab="tone" aria-pressed="false" data-i18n="inspector.tone">Tone</button>
+                    <button type="button" data-inspector-tab="color" aria-pressed="false" data-i18n="inspector.color">Color</button>
+                    <button type="button" data-inspector-tab="tools" aria-pressed="false" data-i18n="inspector.tools">Tools</button>
+                    <button type="button" data-inspector-tab="frame" aria-pressed="false" data-i18n="frame.tab">Frame</button>
+                    <button type="button" data-inspector-tab="masks" aria-pressed="false" data-i18n="localMask.tab">Masks</button>
+                </nav>
+
                 <div id="inspector-scopes" class="px-6 py-5 border-b border-[#28282c] bg-[#1a1a1ef0] backdrop-blur sticky top-0 z-10 shadow-sm">
                     <div class="flex justify-between items-center gap-3 mb-3">
                         <h2 class="text-[10px] font-bold text-zinc-500 tracking-[0.2em] uppercase" id="viz-title" data-i18n="develop.scopes">Scopes</h2>
@@ -615,7 +624,63 @@
                         <button id="btn-paste-settings" class="flex-1 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded transition-colors shadow-sm border border-zinc-700/50 disabled:opacity-50" disabled>Paste Settings</button>
                     </div>
 
-                    <details id="inspector-lens" class="control-group border-t border-[#28282c] pt-4">
+
+                    <section id="inspector-frame" data-inspector-page="frame" hidden class="control-group frame-editor">
+                        <fieldset class="frame-fields" id="frame-fields" disabled>
+                            <label><span data-i18n="frame.kind">Style</span><select id="frame-kind"><option value="off" data-i18n="frame.off">Off</option><option value="solid" data-i18n="frame.solid">Solid color</option><option value="film135" data-i18n="frame.film135">135 Full Frame</option><option value="film135_half" data-i18n="frame.film135Half">135 Half Frame</option><option value="film120" data-i18n="frame.film120">120</option><option value="custom" data-i18n="frame.custom">Custom Scan</option></select></label>
+                            <div class="frame-fields" data-frame-group="solid" hidden>
+                                <div class="frame-row">
+                                    <label><span data-i18n="frame.color">Color</span><input type="color" id="frame-color" data-frame-key="color"></label>
+                                    <label><span data-i18n="frame.hex">Hex color</span><input type="text" id="frame-hex" maxlength="7" spellcheck="false"></label>
+                                </div>
+                                <label><span data-i18n="frame.unit">Units</span><select id="frame-units"><option value="percent" data-i18n="frame.percent">% of short edge</option><option value="pixels" data-i18n="frame.pixels">Pixels</option></select></label>
+                                <label class="frame-checkbox"><input type="checkbox" id="frame-link" data-frame-key="linked"><span data-i18n="frame.link">Link sides</span></label>
+                                <div class="frame-sides"><label><span data-i18n="frame.left">Left</span><input type="number" min="0" max="100" step="0.1" data-frame-width="0"></label><label><span data-i18n="frame.top">Top</span><input type="number" min="0" max="100" step="0.1" data-frame-width="1"></label><label><span data-i18n="frame.right">Right</span><input type="number" min="0" max="100" step="0.1" data-frame-width="2"></label><label><span data-i18n="frame.bottom">Bottom</span><input type="number" min="0" max="100" step="0.1" data-frame-width="3"></label></div>
+                            </div>
+                            <div class="frame-fields" data-frame-group="film" hidden>
+                                <label><span data-i18n="frame.spektra.stock">Film stock</span><select data-spektra-key="stock"><option value="Kodak Portra 400">Kodak Portra 400</option><option value="Kodak Portra 160">Kodak Portra 160</option><option value="Kodak Portra 800">Kodak Portra 800</option><option value="Kodak Gold 200">Kodak Gold 200</option><option value="Kodak Ultramax 400">Kodak Ultramax 400</option><option value="Kodak Ektachrome 100">Kodak Ektachrome 100</option><option value="Fujifilm C200">Fujifilm C200</option><option value="Fujifilm Provia 100F">Fujifilm Provia 100F</option><option value="Fujifilm Velvia 100">Fujifilm Velvia 100</option><option value="CineStill 800T">CineStill 800T</option><option value="Kodak Tri-X 400">Kodak Tri-X 400</option><option value="Ilford HP5 Plus">Ilford HP5 Plus</option><option value="Custom" data-i18n="frame.spektra.option_Custom">Custom</option></select></label>
+                                <label id="frame-custom-edge-text" hidden><span data-i18n="frame.imprint">Edge text</span><input type="text" maxlength="24" data-frame-key="code" spellcheck="false"></label>
+                                <label><span data-i18n="frame.spektra.format">Format</span><select data-spektra-key="format"><option value="135">135</option><option value="135_half" data-i18n="frame.spektra.option_135_half">Half frame</option><option value="120_645">645</option><option value="120_6x6">6x6</option><option value="120_6x7">6x7</option><option value="120_6x8">6x8</option><option value="120_6x9">6x9</option><option value="135_xpan">XPan</option><option value="120_6x12">6x12</option><option value="120_6x17">6x17</option></select></label>
+                                <label><span data-i18n="frame.spektra.view">View</span><select data-spektra-key="view"><option value="strip" data-i18n="frame.spektra.option_strip">Strip</option><option value="filed" data-i18n="frame.spektra.option_filed">Filed</option></select></label>
+                                <label class="frame-checkbox"><input type="checkbox" data-spektra-key="follow_crop"><span data-i18n="frame.spektra.follow_crop">Frame follows crop</span></label>
+                                <label><span data-i18n="frame.spektra.gate">Gate</span><select data-spektra-key="gate"><option value="auto" data-i18n="frame.spektra.option_auto">Camera</option><option value="square" data-i18n="frame.spektra.option_square">Square</option><option value="rounded" data-i18n="frame.spektra.option_rounded">Rounded</option><option value="eared" data-i18n="frame.spektra.option_eared">Eared</option><option value="shouldered" data-i18n="frame.spektra.option_shouldered">Shouldered</option><option value="kicked" data-i18n="frame.spektra.option_kicked">Kicked</option></select></label>
+                                <label><span data-i18n="frame.spektra.holes">Perforations</span><select data-spektra-key="holes"><option value="white" data-i18n="frame.spektra.option_white">White</option><option value="black" data-i18n="frame.spektra.option_black">Black</option></select></label>
+                                <label><span data-i18n="frame.spektra.camera_seed">Camera body seed</span><input type="number" min="1" max="999999" step="1" data-spektra-key="camera_seed"></label><button type="button" data-spektra-next="camera_seed" data-i18n="frame.spektra.camera_next">Another body</button>
+                                <label><span data-i18n="frame.spektra.frame_seed">Film advance seed</span><input type="number" min="1" max="999999" step="1" data-spektra-key="frame_seed"></label><button type="button" data-spektra-next="frame_seed" data-i18n="frame.spektra.frame_next">Advance one frame</button>
+                                <div class="frame-slider-row"><span id="frame-frame_number-label" data-i18n="frame.spektra.frame_number">Frame number (0 = automatic)</span><input type="range" min="0" max="99" step="1" data-spektra-key="frame_number" aria-labelledby="frame-frame_number-label"><input type="number" min="0" max="99" step="1" data-spektra-key="frame_number" aria-labelledby="frame-frame_number-label"></div>
+                                <div class="frame-slider-row"><span id="frame-fog-label" data-i18n="frame.spektra.fog">Edge fog</span><input type="range" min="0" max="4" step="0.01" data-spektra-key="fog" aria-labelledby="frame-fog-label"><input type="number" min="0" max="4" step="0.01" data-spektra-key="fog" aria-labelledby="frame-fog-label"></div>
+                                <div class="frame-slider-row"><span id="frame-leaks-label" data-i18n="frame.spektra.leaks">Spool light leak</span><input type="range" min="0" max="4" step="0.01" data-spektra-key="leaks" aria-labelledby="frame-leaks-label"><input type="number" min="0" max="4" step="0.01" data-spektra-key="leaks" aria-labelledby="frame-leaks-label"></div>
+                                <label class="frame-checkbox"><input type="checkbox" data-spektra-key="date_active"><span data-i18n="frame.spektra.date_active">Date imprint</span></label>
+                                <label><span data-i18n="frame.spektra.date_face">Face</span><select data-spektra-key="date_face"><option value="lcd">lcd</option><option value="dots" data-i18n="frame.spektra.option_dots">Dots</option><option value="data" data-i18n="frame.spektra.option_data">Data</option></select></label>
+                                <label><span data-i18n="frame.spektra.date_order">Date order</span><select data-spektra-key="date_order"><option value="japan" data-i18n="frame.spektra.option_japan">Year month day</option><option value="us" data-i18n="frame.spektra.option_us">Month day year</option></select></label>
+                                <label class="frame-checkbox"><input type="checkbox" data-spektra-key="date_data"><span data-i18n="frame.spektra.date_data">Shooting data</span></label>
+                                <label><span data-i18n="frame.spektra.date_placement">Placement</span><select data-spektra-key="date_placement"><option value="frame" data-i18n="frame.spektra.option_frame">In picture</option><option value="rebate" data-i18n="frame.spektra.option_rebate">Film margin</option></select></label>
+                                <label><span data-i18n="frame.spektra.date_corner">Corner</span><select data-spektra-key="date_corner"><option value="br">br</option><option value="bl">bl</option><option value="tr">tr</option><option value="tl">tl</option></select></label>
+                                <label><span data-i18n="frame.spektra.date_size">Size</span><input type="number" min="0.4" max="3" step="0.05" data-spektra-key="date_size"></label>
+                                <label><span data-i18n="frame.spektra.date_ev">Brightness (EV)</span><input type="number" min="-2" max="8" step="0.1" data-spektra-key="date_ev"></label>
+                            </div>
+                            <div class="frame-fields" data-frame-group="custom" hidden>
+                                <label><span data-i18n="frame.import">Import transparent PNG</span><input type="file" accept="image/png,.png" id="frame-file"></label>
+                                <label><span data-i18n="frame.template">Saved templates</span><select id="frame-template"><option value="" data-i18n="frame.templateSelect">Select a template</option></select></label>
+                                <div class="frame-fields" id="frame-custom-controls" hidden>
+                                    <fieldset class="frame-sides frame-opening">
+                                        <legend><span data-i18n="frame.opening">Opening insets (%)</span></legend>
+                                        <label><span data-i18n="frame.left">Left</span><input type="number" min="0" max="95" step="0.1" data-frame-opening="0"></label><label><span data-i18n="frame.top">Top</span><input type="number" min="0" max="95" step="0.1" data-frame-opening="1"></label><label><span data-i18n="frame.right">Right</span><input type="number" min="0" max="95" step="0.1" data-frame-opening="2"></label><label><span data-i18n="frame.bottom">Bottom</span><input type="number" min="0" max="95" step="0.1" data-frame-opening="3"></label>
+                                    </fieldset>
+                                    <div class="frame-row">
+                                        <label><span data-i18n="frame.rotation">Rotation</span><select data-template-key="rotation"><option value="0">0°</option><option value="1">90°</option><option value="2">180°</option><option value="3">270°</option></select></label>
+                                        <label><span data-i18n="frame.scale">Scale (%)</span><input type="number" min="10" max="300" step="5" data-template-key="scale"></label>
+                                    </div>
+                                    <label><span data-i18n="frame.templateName">Template name</span><input id="frame-template-name" type="text" maxlength="60"></label>
+                                    <button id="frame-template-save" type="button" data-i18n="frame.save">Save template</button>
+                                </div>
+                            </div>
+                        </fieldset>
+                        <div class="frame-row" id="frame-size-row" hidden><span data-i18n="frame.dimensions">Framed size</span><output id="frame-dimensions" aria-live="polite"></output></div>
+                        <div id="frame-status" role="status"></div>
+                    </section>
+
+                    <details id="inspector-lens" data-inspector-page="develop" class="control-group border-t border-[#28282c] pt-4">
                         <summary class="text-[11px] font-bold text-zinc-400" data-i18n="lens.title">RAW lens correction</summary>
                         <div class="tone-curve-panel mt-3" id="lens-controls">
                             <output id="lens-status" aria-live="polite"></output>
@@ -632,11 +697,12 @@
                                 <button type="button" id="lens-import" class="tone-curve-reset" data-i18n="lens.import">Choose XML</button>
                                 <button type="button" id="lens-bundled" class="tone-curve-reset" data-i18n="lens.bundled">Bundled database</button>
                                 <button type="button" id="lens-apply" class="tone-curve-reset" data-i18n="common.apply">Apply</button>
+                                <button type="button" id="lens-apply-roll" class="tone-curve-reset" data-i18n="lens.applyRoll">Apply to roll</button>
                             </div>
                         </div>
                     </details>
 
-                    <details id="inspector-film-base" class="control-group border-t border-[#28282c] pt-4">
+                    <details id="inspector-film-base" data-inspector-page="develop" class="control-group border-t border-[#28282c] pt-4">
                         <summary class="text-[11px] font-bold text-zinc-400" data-i18n="filmBase.title">Film-base sampling</summary>
                         <div class="tone-curve-panel mt-3">
                             <button type="button" id="film-base-negative" class="tone-curve-reset" aria-pressed="false" data-i18n="filmBase.negative">Full negative</button>
@@ -648,13 +714,14 @@
                                 <span id="film-base-swatch" hidden></span><output id="film-base-readout" aria-live="polite"></output>
                                 <button type="button" id="film-base-reset" class="tone-curve-reset" data-i18n="filmBase.auto">Automatic</button>
                             </div>
+                            <button type="button" id="film-base-reuse" class="tone-curve-reset" data-i18n="filmBase.reuse" disabled>Apply last sample</button>
                             <button type="button" id="workflow-sync" class="tone-curve-reset" data-i18n="batch.workflow">Sync development settings</button>
                             <label><input type="checkbox" id="film-base-lock"> <span data-i18n="filmBase.lock">Lock sample</span></label>
                         </div>
                     </details>
 
                     <!-- Auto Invert -->
-                    <div id="inspector-actions" class="control-group border-t border-[#28282c] pt-6">
+                    <div id="inspector-actions" data-inspector-page="develop" class="control-group border-t border-[#28282c] pt-6">
                         <div class="inspector-segmented inspector-action-segment is-single-invert">
                             <button id="btn-auto-color" data-i18n="develop.autoInvert" class="flex-1 px-3 py-2 text-[10px] font-bold tracking-widest uppercase bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded transition-colors shadow-sm border border-zinc-700/50 disabled:opacity-50" disabled>Auto Invert</button>
                             <button id="btn-auto-color-roll" data-i18n="develop.autoInvertRoll" class="flex-1 px-3 py-2 text-[10px] font-bold tracking-widest uppercase bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded transition-colors shadow-sm border border-zinc-700/50 disabled:opacity-50" hidden disabled>Auto Invert Roll</button>
@@ -663,7 +730,7 @@
                     </div>
 
                     <!-- Color Mode -->
-                    <div id="inspector-mode" class="control-group border-t border-[#28282c] pt-6">
+                    <div id="inspector-mode" data-inspector-page="develop" class="control-group border-t border-[#28282c] pt-6">
                         <div class="flex items-center justify-between bg-[#121214] p-1 rounded-md border border-[#28282c]">
                             <button id="btn-mode-color" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all bg-[#28282c] text-zinc-100 shadow-sm disabled:opacity-50">Color</button>
                             <button id="btn-mode-bw" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all text-zinc-500 hover:text-zinc-300 disabled:opacity-50">B&W</button>
@@ -671,7 +738,7 @@
                     </div>
 
                     <!-- Density Targets -->
-                    <div id="inspector-density" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="density">
+                    <div id="inspector-density" data-inspector-page="develop" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="density">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2">
                                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z"></path></svg>
@@ -721,7 +788,7 @@
                     </div>
 
                     <!-- Printer Lights -->
-                    <div id="inspector-printer" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="printer">
+                    <div id="inspector-printer" data-inspector-page="color" hidden class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="printer">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2">
                                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01"></path></svg>
@@ -764,7 +831,7 @@
                     </div>
 
                     <!-- Tone Curve -->
-                    <div id="inspector-curve" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="curve">
+                    <div id="inspector-curve" data-inspector-page="tone" hidden class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="curve">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2">
                                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 19c4 0 3.2-14 8-14s4 14 8 14"></path></svg>
@@ -793,14 +860,36 @@
                         </div>
                     </div>
 
-                    <details id="inspector-tonal" class="control-group border-t border-[#28282c] pt-4">
+                    <details id="inspector-tonal" data-inspector-page="color" hidden class="control-group border-t border-[#28282c] pt-4">
                         <summary class="text-[11px] font-bold text-zinc-400" data-i18n="tonal.title">Tonal color balance</summary>
                         <div class="tone-curve-panel mt-3">
                             <div class="tone-curve-channels" id="tonal-bands" role="group">
+                                <button type="button" class="tone-curve-channel" id="tonal-global-tab" aria-pressed="false" data-i18n="color.global">Global</button>
                                 <button type="button" class="tone-curve-channel" data-band="0" data-i18n="fields.shadows">Shadows</button>
                                 <button type="button" class="tone-curve-channel" data-band="1" data-i18n="tonal.midtones">Midtones</button>
                                 <button type="button" class="tone-curve-channel" data-band="2" data-i18n="fields.highlights">Highlights</button>
                             </div>
+                            <div id="tonal-global-controls" class="flex flex-col gap-5" hidden>
+                            <div class="color-balance-group">
+                                <div class="slider-container">
+                                    <div class="flex justify-between items-center mb-2">
+                                        <label class="text-[11px] font-medium text-zinc-300 tracking-wide">Temperature</label>
+                                        <span id="val-temperature" class="text-[10px] font-mono text-zinc-400">0.00</span>
+                                    </div>
+                                    <input type="range" id="temperature" class="w-full custom-range temperature-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
+                                </div>
+                                <div class="slider-container">
+                                    <div class="flex justify-between items-center mb-2">
+                                        <label class="text-[11px] font-medium text-zinc-300 tracking-wide">Tint</label>
+                                        <span id="val-tint" class="text-[10px] font-mono text-zinc-400">0.00</span>
+                                    </div>
+                                    <input type="range" id="tint" class="w-full custom-range tint-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
+                                </div>
+                            </div>
+                                <div id="global-rgb-controls" class="flex flex-col gap-5"></div>
+                                <button type="button" class="tone-curve-reset" id="global-color-reset" data-i18n="actions.reset">Reset</button>
+                            </div>
+                            <div id="tonal-band-controls" class="flex flex-col gap-3">
                             <div class="tone-curve-frame">
                                 <canvas id="tonal-range" width="440" height="210" class="tonal-range" role="img" aria-label="Tonal ranges" data-i18n-aria-label="tonal.range"></canvas>
                             </div>
@@ -821,10 +910,37 @@
                                 <button id="tonal-reset-all" class="tone-curve-reset" type="button" data-i18n="tonal.resetAll">Reset all</button>
                             </div>
                         </div>
+                        </div>
                     </details>
 
                     <!-- Aesthetics -->
-                    <div id="inspector-aesthetics" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="aesthetics">
+                    <details id="inspector-hsl" data-inspector-page="color" hidden class="control-group border-t border-[#28282c] pt-4">
+                        <summary class="text-[11px] font-bold text-zinc-400" data-i18n="color.hsl">HSL mixer</summary>
+                        <div class="tone-curve-panel mt-3">
+                            <div id="hsl-colors" class="color-swatches" role="group" data-i18n-aria-label="color.channels"></div>
+                            <output id="hsl-current-color" class="text-[11px]" data-i18n="color.red">Red</output>
+                            <div id="hsl-controls" class="flex flex-col gap-5"></div>
+                            <button type="button" class="tone-curve-reset" id="hsl-reset" data-i18n="color.resetHue">Reset selected color</button>
+                        </div>
+                    </details>
+                    <details id="inspector-point-color" data-inspector-page="color" hidden class="control-group border-t border-[#28282c] pt-4">
+                        <summary class="text-[11px] font-bold text-zinc-400" data-i18n="color.points">Point color</summary>
+                        <div class="tone-curve-panel mt-3">
+                            <div class="flex flex-wrap gap-2">
+                                <button type="button" class="tone-curve-reset" id="point-color-pick" aria-pressed="false" data-i18n="color.sample">Sample on photo</button>
+                                <button type="button" class="tone-curve-reset" id="point-color-remove" data-i18n="color.remove">Remove sample</button>
+                            </div>
+                            <output id="point-color-hint" role="status" data-i18n="color.sampleHint" hidden>Click a color in the positive preview. Press Esc to cancel.</output>
+                            <div id="point-color-swatches" class="color-swatches" role="group" data-i18n-aria-label="color.samples"></div>
+                            <div id="point-color-controls" class="flex flex-col gap-5" hidden></div>
+                            <details id="point-color-range-details" hidden>
+                                <summary data-i18n="color.refineRange">Refine range</summary>
+                                <div id="point-color-range-controls" class="mt-3 flex flex-col gap-5"></div>
+                            </details>
+                            <label><input type="checkbox" id="point-color-mask"> <span data-i18n="tonal.mask">Show influence mask</span></label>
+                        </div>
+                    </details>
+                    <div id="inspector-aesthetics" data-inspector-page="tone" hidden class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="aesthetics">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center gap-2">
                             <span class="flex items-center gap-2">
                                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
@@ -878,29 +994,52 @@
                                 </div>
                                 <input type="range" id="shadows" class="w-full custom-range silver-track" min="-0.75" max="0.75" step="0.01" value="0.00" disabled>
                             </div>
-                            <div class="color-balance-group" aria-labelledby="color-balance-title">
-                                <div id="color-balance-title" class="color-balance-title">Color Balance</div>
-                                <div class="slider-container">
-                                    <div class="flex justify-between items-center mb-2">
-                                        <label class="text-[11px] font-medium text-zinc-300 tracking-wide">Temperature</label>
-                                        <span id="val-temperature" class="text-[10px] font-mono text-zinc-400">0.00</span>
-                                    </div>
-                                    <input type="range" id="temperature" class="w-full custom-range temperature-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
+                            <div class="slider-container">
+                                <div class="flex justify-between items-center mb-2">
+                                    <label class="text-[11px] font-medium text-zinc-300 tracking-wide" data-i18n="fields.whites" for="whites">Whites</label>
+                                    <span id="val-whites" class="text-[10px] font-mono text-zinc-400">0.00</span>
                                 </div>
-                                <div class="slider-container">
-                                    <div class="flex justify-between items-center mb-2">
-                                        <label class="text-[11px] font-medium text-zinc-300 tracking-wide">Tint</label>
-                                        <span id="val-tint" class="text-[10px] font-mono text-zinc-400">0.00</span>
-                                    </div>
-                                    <input type="range" id="tint" class="w-full custom-range tint-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
+                                <input type="range" id="whites" class="w-full custom-range silver-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
+                            </div>
+                            <div class="slider-container">
+                                <div class="flex justify-between items-center mb-2">
+                                    <label class="text-[11px] font-medium text-zinc-300 tracking-wide" data-i18n="fields.blacks" for="blacks">Blacks</label>
+                                    <span id="val-blacks" class="text-[10px] font-mono text-zinc-400">0.00</span>
                                 </div>
+                                <input type="range" id="blacks" class="w-full custom-range silver-track" min="-1.00" max="1.00" step="0.01" value="0.00" disabled>
                             </div>
                         </div>
                         </div>
                     </div>
 
                     <!-- Detail -->
-                    <div id="inspector-detail" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="detail">
+                    <section id="inspector-masks" data-inspector-page="masks" hidden class="control-group local-mask-panel">
+                        <div class="local-mask-actions">
+                            <button type="button" data-local-mask-new data-i18n="localMask.new">New mask</button>
+                            <label><input type="checkbox" data-local-mask-overlay> <span data-i18n="localMask.overlay">Show selected mask</span></label>
+                        </div>
+                        <div class="local-mask-actions" data-local-mask-list></div>
+                        <p data-local-mask-status role="status"></p>
+                        <div data-local-mask-controls></div>
+                    </section>
+
+                    <section id="inspector-dust" data-inspector-page="tools" hidden class="control-group">
+                        <h3 class="detail-group-title" data-i18n="dust.title">Dust removal</h3>
+                        <div class="dust-actions">
+                            <button type="button" data-dust-tool data-i18n="dust.brush" aria-pressed="false" disabled>Repair brush</button>
+                            <button type="button" data-dust-compare data-i18n="dust.compare" aria-pressed="false" disabled>Hold to see before</button>
+                            <label><input type="checkbox" data-dust-marks checked> <span data-i18n="dust.marks">Show repair marks</span></label>
+                        </div>
+                        <div class="dust-size">
+                            <label for="dust-size" data-i18n="dust.size">Brush size</label>
+                            <input id="dust-size" type="range" data-dust-size min="1" max="60" step="1" value="6">
+                            <input type="number" data-dust-number min="1" max="60" step="1" value="6"
+                                aria-label="Brush size" data-i18n-aria-label="dust.size">
+                        </div>
+                        <p data-dust-status role="status"></p>
+                    </section>
+
+                    <div id="inspector-detail" data-inspector-page="tools" hidden class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="detail">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2">
                                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v18M3 12h18M6 6l12 12M18 6L6 18"></path></svg>
@@ -976,7 +1115,7 @@
                     </div>
 
                     <!-- Sprocket Settings -->
-                    <div id="inspector-sprocket" class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="sprocket">
+                    <div id="inspector-sprocket" data-inspector-page="tools" hidden class="control-group border-t border-[#28282c] pt-6" data-collapsible-module="sprocket">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2" data-i18n="develop.sprocketSettings">Sprocket Settings</span>
                             <button type="button" class="control-group-toggle" data-collapse-toggle aria-expanded="true" aria-controls="inspector-sprocket-body" aria-label="Collapse or expand this section" data-i18n-aria-label="develop.collapseSection" title="Collapse or expand this section" data-i18n-title="develop.collapseSection">
@@ -1011,7 +1150,7 @@
                     </div>
 
                     <!-- Input Color Science -->
-                    <div id="inspector-input" class="control-group border-t border-[#28282c] pt-6 pb-6" data-collapsible-module="input">
+                    <div id="inspector-input" data-inspector-page="tools" hidden class="control-group border-t border-[#28282c] pt-6 pb-6" data-collapsible-module="input">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2" data-i18n="develop.inputColorScience">Input Color Science</span>
                             <button type="button" class="control-group-toggle" data-collapse-toggle aria-expanded="true" aria-controls="inspector-input-body" aria-label="Collapse or expand this section" data-i18n-aria-label="develop.collapseSection" title="Collapse or expand this section" data-i18n-title="develop.collapseSection">
@@ -1052,7 +1191,7 @@
                     </div>
                     
                     <!-- Print Film Emulation -->
-                    <div id="inspector-print" class="control-group border-t border-[#28282c] pt-6 pb-6" data-collapsible-module="print">
+                    <div id="inspector-print" data-inspector-page="tone" hidden class="control-group border-t border-[#28282c] pt-6 pb-6" data-collapsible-module="print">
                         <h3 class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-5 flex items-center justify-between gap-2">
                             <span class="flex items-center gap-2" data-i18n="develop.printFilmEmulation">Print Film Emulation</span>
                             <button type="button" class="control-group-toggle" data-collapse-toggle aria-expanded="true" aria-controls="inspector-print-body" aria-label="Collapse or expand this section" data-i18n-aria-label="develop.collapseSection" title="Collapse or expand this section" data-i18n-title="develop.collapseSection">
@@ -1192,11 +1331,19 @@
                         <label><input type="checkbox" value="contrast" class="copy-setting-option"><span data-i18n="fields.contrast">Contrast</span></label>
                         <label><input type="checkbox" value="highlights" class="copy-setting-option"><span data-i18n="fields.highlights">Highlights</span></label>
                         <label><input type="checkbox" value="shadows" class="copy-setting-option"><span data-i18n="fields.shadows">Shadows</span></label>
+                        <label><input type="checkbox" value="whites" class="copy-setting-option"><span data-i18n="fields.whites">Whites</span></label>
+                        <label><input type="checkbox" value="blacks" class="copy-setting-option"><span data-i18n="fields.blacks">Blacks</span></label>
                         <label><input type="checkbox" value="saturation" class="copy-setting-option"><span data-i18n="fields.saturation">Saturation</span></label>
                     </fieldset>
                     <fieldset class="copy-settings-group">
                         <legend><label><input type="checkbox" class="copy-settings-group-toggle"><span data-i18n="develop.toneCurve">Tone Curve</span></label></legend>
                         <label><input type="checkbox" value="lensCorrection" class="copy-setting-option"><span data-i18n="lens.title">RAW lens correction</span></label>
+                        <label><input type="checkbox" value="globalBalance" class="copy-setting-option"><span data-i18n="color.globalBalance">Global color balance</span></label>
+                        <label><input type="checkbox" value="colorHsl" class="copy-setting-option"><span data-i18n="color.hsl">HSL mixer</span></label>
+                        <label><input type="checkbox" value="pointColors" class="copy-setting-option"><span data-i18n="color.points">Point color</span></label>
+                        <label><input type="checkbox" value="frame" class="copy-setting-option"><span data-i18n="copy.frame">Frame</span></label>
+                        <label><input type="checkbox" value="masks" class="copy-setting-option"><span data-i18n="copy.masks">Local masks</span></label>
+                        <label><input type="checkbox" value="manualFilmBase" class="copy-setting-option"><span data-i18n="filmBase.title">Film base sample</span></label>
                         <label><input type="checkbox" value="tonalBalance" class="copy-setting-option"><span data-i18n="tonal.title">Tonal color balance</span></label>
                         <label><input type="checkbox" value="curve" class="copy-setting-option"><span data-i18n="copy.curveAllChannels">Tone Curve (all four channels)</span></label>
                     </fieldset>
@@ -1630,6 +1777,11 @@
                     <label><input type="checkbox" value="manual_film_base"> <span data-i18n="batch.lockedBase">Locked film base</span></label>
                     <label><input type="checkbox" value="lens_correction"> <span data-i18n="lens.title">RAW lens correction</span></label>
                     <label><input type="checkbox" value="tonal_balance"> <span data-i18n="tonal.title">Tonal color balance</span></label>
+                    <label><input type="checkbox" value="global_color"> <span data-i18n="color.globalBalance">Global color balance</span></label>
+                    <label><input type="checkbox" value="color_hsl"> <span data-i18n="color.hsl">HSL mixer</span></label>
+                    <label><input type="checkbox" value="frame"><span data-i18n="copy.frame">Frame</span></label>
+                    <label><input type="checkbox" value="masks"><span data-i18n="copy.masks">Local masks</span></label>
+                    <label><input type="checkbox" value="point_colors"> <span data-i18n="color.points">Point color</span></label>
                 </fieldset>
                 <p class="text-[11px] leading-relaxed text-zinc-400" data-i18n="batch.appliesHint">Applies the Film Area and the film base to every selected frame — never the display endpoints, which belong to Copy Settings.</p>
                 <div class="flex justify-end gap-3 pt-2">
@@ -1673,7 +1825,8 @@
                                 <optgroup label="Finished image">
                                     <option value="tiff16">TIFF · 16-bit</option>
                                     <option value="tiff8">TIFF · 8-bit</option>
-                                    <option value="png">PNG · 16-bit</option>
+                                    <option value="heic_hdr" id="export-format-hdr" data-i18n="export.formatHdrHeic" hidden disabled>HDR HEIC · iPhone Photos</option>
+                                <option value="png">PNG · 16-bit</option>
                                     <option value="jpeg" selected>JPEG · 8-bit</option>
                                 </optgroup>
                                 <optgroup label="Linear / RAW">
@@ -1686,6 +1839,7 @@
                         <div class="export-info-note" id="export-format-note">Encoded files carry the display transfer curve.</div>
                         <label class="export-field">
                             <span>Output color</span>
+                            <span id="export-hdr-color-space" hidden>BT.2020 / PQ (10-bit)</span>
                             <select id="export-colorspace">
                                 <option value="srgb">sRGB IEC 61966-2.1</option>
                                 <option value="display-p3">Display P3</option>
@@ -1698,7 +1852,7 @@
                         </label>
                         <div class="export-field" id="export-quality-group">
                             <div class="export-field-row">
-                                <span>JPEG quality</span>
+                                <span id="export-quality-label">JPEG quality</span>
                                 <output id="export-quality-val" for="export-quality">92</output>
                             </div>
                             <input type="range" id="export-quality" min="40" max="100" value="92" step="1">
@@ -1944,8 +2098,12 @@
     <script src="settings-copy.js"></script>
     <script src="tone-curve.js"></script>
     <script src="tonal-balance.js"></script>
+    <script src="color-mixer.js"></script>
+    <script src="local-masks.js"></script>
+    <script src="dust-editor.js"></script>
     <script src="export-settings.js"></script>
     <script src="i18n.js"></script>
+    <script src="frame-editor.js"></script>
     <script src="main.js"></script>
     <script src="import-controls.js"></script>
 </body>

@@ -1,5 +1,6 @@
 {
   "productName": "NexFilm Engine Enhanced",
+  "version": "1.3.6",
   "identifier": "com.nexfilm.engine.enhanced",
   "app": {
     "windows": [{
@@ -9,7 +10,19 @@
     }]
   },
   "bundle": {
-    "createUpdaterArtifacts": false
+    "createUpdaterArtifacts": false,
+    "resources": {
+  "assets/luts/": "assets/luts/",
+  "assets/lensfun-licenses/": "assets/lensfun-licenses/",
+  "assets/hdr-heic-licenses/": "assets/hdr-heic-licenses/",
+  "assets/ai-runtime/": "assets/ai-runtime/",
+  "LICENSE": "assets/spektra-frame-licenses/GPL-3.0.txt",
+  "vendor/spektra_frame/NOTICE": "assets/spektra-frame-licenses/NOTICE.txt",
+  "vendor/spektra_frame/STB-LICENSE": "assets/spektra-frame-licenses/stb-LICENSE.txt",
+  "vendor/spektra_frame/fonts/LICENSE": "assets/spektra-frame-licenses/LiberationSans-OFL.txt",
+  "vendor/spektra_frame/fonts/DejaVu-LICENSE": "assets/spektra-frame-licenses/DejaVu-LICENSE.txt"
+},
+    "windows": {"webviewInstallMode": {"type": "offlineInstaller"}}
   },
   "plugins": {
     "updater": { "endpoints": [] }

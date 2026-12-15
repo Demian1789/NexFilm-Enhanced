@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { defaults, normalize, weights } = require('./tonal-balance.js');
+const { defaults, normalize, weights, handlePositions, graphProjection } = require('./tonal-balance.js');
 
 test('old stored edits use neutral gains and valid default ranges', () => {
     assert.deepEqual(normalize(undefined), defaults());
@@ -34,4 +34,16 @@ test('independent handles affect only their selected side before normalization',
     bands[1].range[1] = 65;
     assert.ok(weights(bands, 26)[1] > initial[1]);
     assert.deepEqual(weights(bands, 62), right);
+});
+
+test('range dots follow the softened transition and share the plotted coordinates', () => {
+    const [center, left, right] = handlePositions([50, 24, 18, 1.5]);
+    assert.deepEqual([center, left, right], [50, 14, 77]);
+    assert.deepEqual(handlePositions([32, 100, 100, 2]), [32, 0, 100]);
+    const plot = graphProjection(440, 210);
+    for (const point of [0, left, center, right, 100]) {
+        assert.ok(Math.abs(plot.luminance(plot.x(point)) - point) < 1e-8);
+    }
+    assert.equal(plot.y(1), plot.top);
+    assert.equal(plot.y(0), plot.bottom);
 });

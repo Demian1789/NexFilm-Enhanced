@@ -52,3 +52,6 @@ website/dist/
 website/.astro/
 website/.pagefind/
 website/public/workspace-demo/
+
+/assets/ai-runtime/models/
+/assets/ai-runtime/python/

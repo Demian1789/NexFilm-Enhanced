@@ -42,10 +42,65 @@ fn build_raw_mosaic_shim() {
     println!("cargo:rerun-if-changed=src/raw_mosaic_shim.cpp");
 }
 
+fn build_spektra_frame() {
+    use std::fmt::Write;
+    let source = Path::new("vendor/spektra_frame");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut header = String::from("#pragma once\nnamespace spk::imprint::font_data {\n");
+    for (identifier, filename) in [
+        ("regular", "LiberationSans-Regular.ttf"),
+        ("bold", "LiberationSans-Bold.ttf"),
+        ("mono_bold", "DejaVuSansMono-Bold.ttf"),
+    ] {
+        let bytes =
+            std::fs::read(source.join("fonts").join(filename)).expect("Spektra imprint font");
+        writeln!(header, "const unsigned char {identifier}[] = {{").unwrap();
+        for line in bytes.chunks(24) {
+            for byte in line {
+                write!(header, "0x{byte:02x},").unwrap();
+            }
+            header.push('\n');
+        }
+        header.push_str("};\n");
+    }
+    header.push_str("}\n");
+    std::fs::write(output.join("spk_imprint_fonts.hpp"), header)
+        .expect("write embedded imprint fonts");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("/utf-8")
+        .define("SPK_VULKAN_BACKEND", None)
+        .include(output)
+        .file(source.join("film_frame.cpp"))
+        .file(source.join("imprint_raster.cpp"))
+        .compile("nexfilm_spektra_frame");
+    println!("cargo:rerun-if-changed=vendor/spektra_frame");
+}
+
 fn main() {
+    if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+        let archive_dir =
+            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("vendor/hdr-heic");
+        println!("cargo:rustc-link-search=native={}", archive_dir.display());
+        println!("cargo:rustc-link-lib=static=nexfilm_hdr");
+        println!("cargo:rerun-if-changed=vendor/hdr-heic/nexfilm_hdr.lib");
+    }
     build_raw_mosaic_shim();
+    build_spektra_frame();
     tauri_build::build();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag_if_supported("/EHsc")
+            .file("src/export_gpu.cpp")
+            .compile("nexfilm_export_gpu");
+        println!("cargo:rerun-if-changed=src/export_gpu.cpp");
+        println!("cargo:rustc-link-lib=d3d11");
+        println!("cargo:rustc-link-lib=dxgi");
+        println!("cargo:rustc-link-lib=d3dcompiler");
         // Unit tests that build a mock Tauri app link common controls without
         // the application resource, so declare the v6 dependency for the linker.
         println!(

@@ -9,6 +9,7 @@
     "core:default",
     "core:event:allow-listen",
     "core:event:allow-emit",
+    "core:window:allow-destroy",
     "dialog:default",
     "dialog:allow-ask",
     "dialog:allow-confirm",

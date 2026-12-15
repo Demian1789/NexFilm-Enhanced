@@ -71,4 +71,11 @@ assert.deepEqual(invokeArgs, {
 });
 assert.ok(!Object.hasOwn(invokeArgs, 'export_ids'), 'Tauri arguments must use camelCase');
 
+const hdrSettings = {
+    ...invokeArgs, format: 'heic_hdr', colorSpace: 'display-p3',
+};
+assert.equal(createExportInvokeArgs(['image-1'], 'C:\\Exports', hdrSettings).colorSpace, 'rec2020');
+assert.match(validateExportSettings({ ...hdrSettings, quality: null }), /HEIC quality/);
+
+
 console.log('Export settings contract verified.');

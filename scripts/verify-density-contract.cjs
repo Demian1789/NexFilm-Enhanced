@@ -137,8 +137,8 @@ assert.doesNotMatch(
 );
 assert.match(
     mainSource,
-    /autoInvertAppliedActiveImage = showsRenderedPreview;/,
-    'Only a rendered preview may mark a frame as developed when it is opened',
+    /autoInvertAppliedActiveImage = developedFrame;/,
+    'Stored inversion endpoints must restore the positive even when batch edits invalidate its thumbnail',
 );
 // A frame that was never inverted has no endpoints to render with. Nothing may
 // turn it into a positive — the canvas or a stored render — before the user
@@ -240,8 +240,8 @@ assert.doesNotMatch(
 assert.match(commandSource, /pipeline_state\.content_range = None/);
 assert.match(
     mainSource,
-    /pipelineHasCompleteRollAnchors\(currentPipelineState\)\s*&&\s*!showsRenderedPreview/,
-    'A Roll frame stays staged until a render it can show exists',
+    /pipelineHasCompleteRollAnchors\(currentPipelineState\)\s*&&\s*!developedFrame/,
+    'An undeveloped Roll frame stays staged until it has inversion endpoints',
 );
 assert.match(
     mainSource,
