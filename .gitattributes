@@ -3,12 +3,10 @@
 # 规范化前仓库索引已全部为 LF(2026-11-03 核验:221 个文本文件 0 个 CRLF/mixed),
 # 因此引入本文件不会改变任何已跟踪文件的内容。
 * text=auto eol=lf
-
 # Windows 批处理脚本如将来加入,保持 CRLF(当前仓库没有此类文件)
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
-
 # 明确的二进制类型,防止 text=auto 误判
 *.png binary
 *.jpg binary
@@ -30,7 +28,6 @@
 *.pdf binary
 *.zip binary
 *.gz binary
-
 # 相机原始文件与扫描底片样张,永不转换
 *.raf binary
 *.nef binary
@@ -44,3 +41,5 @@
 *.orf binary
 *.rw2 binary
 *.raw binary
+assets/ai-runtime/models/**/*.onnx filter=lfs diff=lfs merge=lfs -text
+assets/ai-runtime/models/**/*.onnx_data filter=lfs diff=lfs merge=lfs -text

@@ -4,13 +4,17 @@
 
 <h1 align="center">NexFilm Engine</h1>
 
+> **Windows x64 完整版 / Offline installer:** [下载 NexFilm Enhanced 1.3.6](https://github.com/Demian1789/NexFilm-Enhanced/releases/download/v1.3.6/NexFilm-Enhanced-1.3.6-Windows-x64-Offline-Setup.exe).
+> 安装包内置 AI 模型、Python/ONNX Runtime 和 WebView2 离线安装组件，无需另下模型。不要下载 GitHub 的 Source code ZIP 来安装。
+> The installer bundles the AI models and runtimes. The macOS links below are for the upstream project.
+
 <p align="center">
   Film-negative conversion, color grading, and roll management in one local desktop workspace.<br>
   集负片转换、校色、胶卷管理与高质量输出于一体的本地桌面应用。
 </p>
 
 <p align="center">
-  <a href="https://github.com/BillyDu-TJ/NexFilm/releases/latest"><img alt="Download for Windows x64" src="https://img.shields.io/badge/Windows-x64%20installer-1677ff?style=for-the-badge&logo=windows11&logoColor=white"></a>
+  <a href="https://github.com/Demian1789/NexFilm-Enhanced/releases/download/v1.3.6/NexFilm-Enhanced-1.3.6-Windows-x64-Offline-Setup.exe"><img alt="Download NexFilm Enhanced Offline for Windows x64" src="https://img.shields.io/badge/Windows-x64%20installer-1677ff?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/BillyDu-TJ/NexFilm/releases/latest"><img alt="Download for macOS Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=for-the-badge&logo=apple&logoColor=white"></a>
   <a href="https://github.com/BillyDu-TJ/NexFilm/releases/latest"><img alt="Download for macOS Intel" src="https://img.shields.io/badge/macOS-Intel-555555?style=for-the-badge&logo=apple&logoColor=white"></a>
 </p>
