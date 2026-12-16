@@ -8,6 +8,25 @@
 > 安装包内置 AI 模型、Python/ONNX Runtime 和 WebView2 离线安装组件，无需另下模型。不要下载 GitHub 的 Source code ZIP 来安装。
 > The installer bundles the AI models and runtimes. The macOS links below are for the upstream project.
 
+## 增强版 1.3.6 相比原版 1.2.2 新增了什么？
+
+本项目基于 [BillyDu-TJ/NexFilm v1.2.2](https://github.com/BillyDu-TJ/NexFilm/tree/1c52ec7ed426cbd1c69eeea0162b4ec06a2636a6) 开发。以下是增强版新增或改进的功能：
+
+| 功能 | 可以怎么用 |
+| --- | --- |
+| 片基取样与整卷同步 | 在反相前查看完整负片，点选或框选未曝光片基。锁定样本后，可将片基同步到同卷且翻拍参数匹配的照片，减少逐张校色的差异。 |
+| RAW 镜头校正 | 根据 EXIF 匹配 Lensfun 配置，也可手选机身和镜头、导入 XML，校正畸变、色差和暗角。 |
+| 精细调色 | 分别调整暗部、中间调和高光，预览各段影响范围。支持整体色彩平衡、八色 HSL，以及直接在正片上取色调整。 |
+| 印片光白平衡修复 | 在反相后的正片上选取中性区域。吸管现在按各通道的黑白端点计算校正量，减少取样后反而偏色的问题。 |
+| 本地 AI 与局部蒙版 | 可选取天空、人物、植被、建筑，或按景深生成蒙版；也可用画笔、线性渐变、径向渐变和颜色范围做局部调整。 |
+| 除尘与细节检查 | 切换原尺寸预览，用修复画笔处理灰尘，按住对比修复前后的细节。 |
+| 胶片边框与日期印字 | 自定义片窗、齿孔、帧号、边缘灰雾和漏光效果，模拟日期后背印字。 |
+| 便携胶卷工程 | 可将胶卷保存为便携工程，之后重新打开继续编辑。 |
+| HDR 照片导出 | 直接导出 10 位 HEIC（BT.2020 / PQ），已在支持 HDR 的 iPhone「照片」中验证 HDR 显示。 |
+| Windows x64 离线安装 | 安装包包含本地 AI 模型、Python、ONNX Runtime 和 WebView2 离线安装组件，无需自行配置推理环境。 |
+
+**使用提醒：** 增强版与原版共用资料库。用原版重新保存照片可能丢失增强版新增的编辑参数。建议在增强版中继续编辑。详见[负片冲印操作说明](docs/negative-workflow.md)。
+
 <p align="center">
   Film-negative conversion, color grading, and roll management in one local desktop workspace.<br>
   集负片转换、校色、胶卷管理与高质量输出于一体的本地桌面应用。
